@@ -6,11 +6,18 @@ import type { Client } from 'pg';
 import { ConfigFileError, parseConfig, readConfigFile, type Config } from './config';
 import { convertersDir } from './converters';
 import { connectMongo } from './mongo';
-import { connectPostgres, validatePostgres } from './postgres';
-import { formatPath, type Problem } from './problem';
+import { connectPostgres, validatePostgres, type ConnectResult } from './postgres';
+import type { Problem } from './problem';
 import { connectionSecrets, errorText, redact, wholeStringSecrets } from './secrets';
-import { ensureControlTables, pairsInOrder, syncPair, unresolvedFailures } from './sync';
-import { validateOffline } from './validate-offline';
+import {
+  ensureControlTables,
+  pairsInOrder,
+  syncPair,
+  unresolvedFailures,
+  type Pair,
+  type SyncOptions,
+} from './sync';
+import { validateOffline, type ResolvedTable } from './validate-offline';
 
 export const USAGE =
   'usage: mongo-pg-sync validate --config <path> [--offline] | mongo-pg-sync run --config <path>';
@@ -120,7 +127,9 @@ async function validate(
   return EXIT_OK;
 }
 
-type Checked = { ok: true; config: Config; client: Client | null } | { ok: false; code: number };
+type Checked =
+  | { ok: true; config: Config; tables: ResolvedTable[]; client: Client | null }
+  | { ok: false; code: number };
 
 /**
  * Both validation steps; on success the PostgreSQL connection stays open for
@@ -171,7 +180,7 @@ async function checkConfig(
   }
   if (offline) {
     output.out('PostgreSQL checks: skipped (--offline)');
-    return { ok: true, config, client: null };
+    return { ok: true, config, tables: offlineResult.tables, client: null };
   }
 
   const connection = await connectPostgres(config.postgres.uriEnv, env);
@@ -191,7 +200,7 @@ async function checkConfig(
     await connection.client.end().catch(() => undefined);
     return { ok: false, code: EXIT_INVALID };
   }
-  return { ok: true, config, client: connection.client };
+  return { ok: true, config, tables: offlineResult.tables, client: connection.client };
 }
 
 async function run(
@@ -204,28 +213,33 @@ async function run(
 ): Promise<number> {
   const checked = await checkConfig(configArg, false, env, output, setConnectionStrings);
   if (!checked.ok) return checked.code;
-  const { config } = checked;
+  const { config, tables } = checked;
+  // The validation connection stays open: it creates the control tables before
+  // the first group and counts unresolved failures after the last.
   const pg = checked.client as Client;
   try {
-    const converted = Object.entries(config.postgres.tables).flatMap(([table, spec]) =>
-      spec.from.flatMap((entry, index) =>
-        entry.convert === undefined
-          ? []
-          : [formatPath(['postgres', 'tables', table, 'from', index, 'convert'])],
-      ),
-    );
-    if (converted.length > 0) {
-      output.err(`run does not support "convert" entries yet: ${converted.join(', ')}; use "map"`);
-      return EXIT_INVALID;
-    }
-
     const mongo = await connectMongo(config.mongo.uriEnv, env);
     if (!mongo.ok) {
       output.out(`MongoDB: not connected: ${mongo.message}`);
       return EXIT_INVALID;
     }
     try {
-      return await runPairs(config, pg, mongo.db, output, signal, secrets);
+      const options: SyncOptions = {
+        batchSize: config.sync.batchSize,
+        readPreference: config.mongo.readPreference,
+        secrets: secrets(),
+      };
+      const groups = pairsInOrder(config, tables);
+      return await runGroups(
+        groups,
+        pg,
+        mongo.db,
+        config.postgres.uriEnv,
+        env,
+        output,
+        signal,
+        options,
+      );
     } finally {
       await mongo.client.close().catch(() => undefined);
     }
@@ -234,47 +248,42 @@ async function run(
   }
 }
 
-async function runPairs(
-  config: Config,
+/**
+ * Groups run one after another; the pairs of a group run in parallel, each on
+ * its own PostgreSQL connection, so at most (largest group in pairs) + 1
+ * connections are open, counting the validation connection. A group's lines are
+ * printed once all its pairs have finished, in pairsInOrder order, so the
+ * output does not depend on timing. After a failed pair the group finishes and
+ * later groups do not start.
+ */
+async function runGroups(
+  groups: readonly Pair[][],
   pg: Client,
   db: Db,
+  uriEnv: string,
+  env: NodeJS.ProcessEnv,
   output: Output,
   signal: AbortSignal,
-  secrets: () => string[],
+  options: SyncOptions,
 ): Promise<number> {
+  // A function, so TypeScript does not narrow the property across awaits.
+  const aborted = () => signal.aborted;
   await ensureControlTables(pg);
-  const groups = pairsInOrder(config);
   let failedPair = false;
   let groupsRun = 0;
   for (const group of groups) {
+    if (aborted()) break;
     groupsRun++;
-    for (const pair of group) {
-      if (signal.aborted) break;
-      const name = `${pair.source} -> ${pair.table}`;
-      try {
-        const r = await syncPair(
-          pg,
-          db,
-          pair,
-          { batchSize: config.sync.batchSize, readPreference: config.mongo.readPreference },
-          signal,
-        );
-        const skipped = r.skipped > 0 ? `, skipped ${String(r.skipped)} (cursor not a date)` : '';
-        output.out(
-          `${name}: read ${String(r.read)}, written ${String(r.written)}, ` +
-            `unchanged or older ${String(r.unchanged)}, failed ${String(r.failed)}${skipped}`,
-        );
-      } catch (err) {
-        // Password pieces are cut from the driver's text, as in connectPostgres,
-        // but not from the pair name, which comes from the config.
-        output.out(`${name}: error: ${redact(errorText(err), secrets())}`);
-        failedPair = true;
-      }
+    const outcomes = await runGroup(group, db, uriEnv, env, signal, options);
+    for (const outcome of outcomes) {
+      // null: the signal came before the pair started.
+      if (outcome === null) continue;
+      output.out(outcome.line);
+      if (outcome.failed) failedPair = true;
     }
-    // The group finishes; later groups do not start.
-    if (failedPair || signal.aborted) break;
+    if (failedPair || aborted()) break;
   }
-  if (signal.aborted && !failedPair) {
+  if (aborted() && !failedPair) {
     output.out('Stopped by a signal; the remaining pairs did not run.');
     return EXIT_OK;
   }
@@ -294,6 +303,78 @@ async function runPairs(
     return EXIT_INVALID;
   }
   return EXIT_OK;
+}
+
+interface PairOutcome {
+  line: string;
+  failed: boolean;
+}
+
+/**
+ * Opens one connection per pair, one after another, then runs all pairs at
+ * once. Not in parallel: PostgreSQL's per-role connection limit is approximate
+ * for backends that start together, and both of two simultaneous connections
+ * can be refused where one would fit. In sequence, the pairs first in config
+ * order get the connections. A null outcome: the pair did not start.
+ */
+async function runGroup(
+  group: readonly Pair[],
+  db: Db,
+  uriEnv: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  options: SyncOptions,
+): Promise<(PairOutcome | null)[]> {
+  const connections: ConnectResult[] = [];
+  const closeAll = async () => {
+    for (const c of connections) if (c.ok) await c.client.end().catch(() => undefined);
+  };
+  try {
+    // A failed connect is reported by its pair; the client is already closed then.
+    for (let i = 0; i < group.length && !signal.aborted; i++) {
+      connections.push(await connectPostgres(uriEnv, env));
+    }
+  } catch (err) {
+    await closeAll();
+    throw err;
+  }
+  if (signal.aborted) {
+    // The signal came while the connections were being opened.
+    await closeAll();
+    return group.map(() => null);
+  }
+  return Promise.all(
+    group.map((pair, i) => runPair(pair, connections[i] as ConnectResult, db, signal, options)),
+  );
+}
+
+/** Never rejects: every error of the pair becomes its line; closes its connection when done. */
+async function runPair(
+  pair: Pair,
+  connection: ConnectResult,
+  db: Db,
+  signal: AbortSignal,
+  options: SyncOptions,
+): Promise<PairOutcome> {
+  const name = `${pair.source} -> ${pair.table}`;
+  // Its message is already redacted by connectPostgres.
+  if (!connection.ok) return { line: `${name}: error: ${connection.message}`, failed: true };
+  try {
+    const r = await syncPair(connection.client, db, pair, options, signal);
+    const skipped = r.skipped > 0 ? `, skipped ${String(r.skipped)} (cursor not a date)` : '';
+    return {
+      line:
+        `${name}: read ${String(r.read)}, written ${String(r.written)}, ` +
+        `unchanged or older ${String(r.unchanged)}, failed ${String(r.failed)}${skipped}`,
+      failed: false,
+    };
+  } catch (err) {
+    // Password pieces are cut from the driver's text, as in connectPostgres,
+    // but not from the pair name, which comes from the config.
+    return { line: `${name}: error: ${redact(errorText(err), options.secrets)}`, failed: true };
+  } finally {
+    await connection.client.end().catch(() => undefined);
+  }
 }
 
 function printProblems(output: Output, step: string, problems: readonly Problem[]): void {

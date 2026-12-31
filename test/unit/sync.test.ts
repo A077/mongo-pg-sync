@@ -1,4 +1,5 @@
-import { bySize, isDataError } from '../../src/sync';
+import { connectionSecrets } from '../../src/secrets';
+import { bySize, isDataError, storedErrorText } from '../../src/sync';
 
 /** A deterministic sequence, so a failure can be repeated. */
 function lengths(seed: number, count: number, max: number): number[] {
@@ -57,5 +58,20 @@ describe('isDataError', () => {
     ['42501', false],
   ])('SQLSTATE %s: %s', (code, expected) => {
     expect(isDataError({ code })).toBe(expected);
+  });
+});
+
+describe('storedErrorText', () => {
+  const uri = 'postgres://app:Pw-secret-1@db:5432/reporting';
+
+  it('removes every NUL before redacting, so a NUL inside a connection string cannot hide it', () => {
+    const broken = `cannot reach postgres://app:Pw-se\u0000cret-1@db:5432/reporting \u0000`;
+    expect(storedErrorText(broken, connectionSecrets(uri))).toBe('cannot reach *** ');
+  });
+
+  it('redacts the password alone', () => {
+    expect(storedErrorText('bad value "Pw-secret-1"', connectionSecrets(uri))).toBe(
+      'bad value "***"',
+    );
   });
 });

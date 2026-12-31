@@ -1,0 +1,14 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "primary",
+    "sources": { "leaky": { "collection": "leaky", "cursor": "updatedAt" } }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "leaky": { "key": ["id"], "from": [{ "source": "leaky", "convert": { "name": "leaky" } }] }
+    }
+  },
+  "syncOrder": [["leaky"]]
+}

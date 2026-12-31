@@ -1,0 +1,14 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "primary",
+    "sources": { "faulty": { "collection": "faulty", "cursor": "updatedAt" } }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "faulty": { "key": ["id"], "from": [{ "source": "faulty", "convert": { "name": "faulty" } }] }
+    }
+  },
+  "syncOrder": [["faulty"]]
+}

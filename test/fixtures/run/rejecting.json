@@ -1,0 +1,17 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "primary",
+    "sources": { "rejecting": { "collection": "rejecting", "cursor": "updatedAt" } }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "rejecting": {
+        "key": ["id"],
+        "from": [{ "source": "rejecting", "convert": { "name": "faulty" } }]
+      }
+    }
+  },
+  "syncOrder": [["rejecting"]]
+}

@@ -1,19 +1,32 @@
+import { types } from 'node:util';
 import { BSON, type Db, type Document, type ReadPreferenceMode } from 'mongodb';
 import type { Client } from 'pg';
 import type { Config } from './config';
+import type { ConvertSpec } from './converters';
 import { quoteIdent, tableIdent } from './postgres';
-import { buildRowJson, readPath, timestampText, type ColumnSpec, type RowSpec } from './row';
-import { errorText } from './secrets';
+import { quoteList } from './problem';
+import {
+  RowError,
+  buildRowJson,
+  isPlainObject,
+  readPath,
+  timestampText,
+  type ColumnSpec,
+  type RowSpec,
+} from './row';
+import { errorText, redact } from './secrets';
+import type { ResolvedTable } from './validate-offline';
 
-/** One (source, table) pair of a config entry with "map". */
-export interface Pair {
+/** One (source, table) pair: a config entry with "map" or with "convert". */
+export type Pair = {
   source: string;
   collection: string;
   cursor: string;
   table: string;
   key: string[];
-  map: Record<string, string>;
-}
+} & (
+  { map: Record<string, string>; convert?: undefined } | { map?: undefined; convert: ConvertSpec }
+);
 
 export interface PairResult {
   read: number;
@@ -28,6 +41,8 @@ export interface PairResult {
 export interface SyncOptions {
   batchSize: number;
   readPreference: ReadPreferenceMode;
+  /** Cut from every error stored in failed_documents (connectionSecrets of both connection strings). */
+  secrets: readonly string[];
 }
 
 const JSON_OIDS = new Set([114, 3802]);
@@ -35,22 +50,26 @@ const JSON_OIDS = new Set([114, 3802]);
 /** 4714-11-24 BC 00:00 UTC, the earliest timestamptz PostgreSQL accepts. */
 const EARLIEST_TIMESTAMPTZ = Date.UTC(-4713, 10, 24);
 
-/** The pairs in syncOrder order: groups in order, sources in a group in order, tables in config order. */
-export function pairsInOrder(config: Config): Pair[][] {
+/**
+ * The pairs in syncOrder order: groups in order, sources in a group in order,
+ * tables in config order. `tables` is the result of offline validation, which
+ * loaded each converter and checked its columns; run uses exactly those.
+ */
+export function pairsInOrder(config: Config, tables: readonly ResolvedTable[]): Pair[][] {
   return config.syncOrder.map((group) =>
     group.flatMap((source) => {
       const { collection, cursor } = config.mongo.sources[source] ?? { collection: '', cursor: '' };
       return Object.entries(config.postgres.tables).flatMap(([table, spec]) =>
-        spec.from
-          .filter((entry) => entry.source === source && entry.map !== undefined)
-          .map((entry) => ({
-            source,
-            collection,
-            cursor,
-            table,
-            key: spec.key,
-            map: entry.map ?? {},
-          })),
+        spec.from.flatMap((entry, index): Pair[] => {
+          if (entry.source !== source) return [];
+          const base = { source, collection, cursor, table, key: spec.key };
+          if (entry.map !== undefined) return [{ ...base, map: entry.map }];
+          const convert = tables.find((t) => t.name === table)?.entries[index]?.convert;
+          if (convert === undefined) {
+            throw new Error(`the converter of ${table} from[${String(index)}] was not validated`);
+          }
+          return [{ ...base, convert }];
+        }),
       );
     }),
   );
@@ -103,7 +122,7 @@ export interface Unresolved {
 
 export async function unresolvedFailures(
   pg: Client,
-  pairs: readonly Pair[],
+  pairs: readonly { source: string; table: string }[],
 ): Promise<Unresolved[]> {
   const result = await pg.query<Unresolved>(
     `SELECT f.source, f.target_table AS table, count(*)::int AS count
@@ -164,7 +183,7 @@ export async function syncPair(
         docs.push(doc);
       }
       if (docs.length === 0 || aborted()) break;
-      const result = await writeBatch(pg, pair, spec, upsert, docs);
+      const result = await writeBatch(pg, pair, spec, upsert, docs, options.secrets);
       for (const k of Object.keys(total) as (keyof PairResult)[]) total[k] += result[k];
       if (docs.length < options.batchSize) break;
     }
@@ -197,7 +216,12 @@ async function rowSpec(pg: Client, pair: Pair): Promise<TargetSpec> {
   );
   const byName = new Map(types.rows.map((r) => [r.attname, r]));
   const typeOf = (name: string) => byName.get(name)?.type ?? 'text';
-  const columns: ColumnSpec[] = Object.entries(pair.map).map(([name, path]) => {
+  // A converter column has no path: its value is the result's property of that name.
+  const written: [string, string | undefined][] =
+    pair.convert === undefined
+      ? Object.entries(pair.map)
+      : pair.convert.columns.map((name) => [name, undefined]);
+  const columns: ColumnSpec[] = written.map(([name, path]) => {
     const column = byName.get(name);
     let kind: ColumnSpec['kind'] = 'text';
     if (JSON_OIDS.has(column?.typid ?? 0)) kind = 'json';
@@ -255,14 +279,16 @@ async function readCheckpoint(pg: Client, pair: Pair): Promise<Date | undefined>
   return result.rows[0]?.cursor_value;
 }
 
+/** id: _id as canonical Extended JSON. */
 interface Prepared {
-  doc: Document;
+  id: string;
   version: Date;
   json: string;
 }
 
+/** error: the raw text; storedErrorText makes it safe to store. */
 interface Failure {
-  doc: Document;
+  id: string;
   version: Date;
   error: string;
 }
@@ -273,28 +299,33 @@ async function writeBatch(
   spec: RowSpec,
   upsert: string,
   docs: readonly Document[],
+  secrets: readonly string[],
 ): Promise<PairResult> {
   const result: PairResult = { read: docs.length, written: 0, unchanged: 0, failed: 0, skipped: 0 };
   const rows: Prepared[] = [];
   const failures: Failure[] = [];
   let checkpoint: Date | undefined;
   for (const doc of docs) {
-    const version = readPath(doc, pair.cursor);
-    if (!(version instanceof Date) || Number.isNaN(version.getTime())) {
+    const cursorValue = readPath(doc, pair.cursor);
+    if (!(cursorValue instanceof Date) || Number.isNaN(cursorValue.getTime())) {
       result.skipped++;
       continue;
     }
+    // Taken by value before a converter sees the document: it may change _id,
+    // replace the cursor field or change the Date object itself in place.
+    const version = new Date(cursorValue.getTime());
+    const id = documentId(doc);
     if (version.getTime() < EARLIEST_TIMESTAMPTZ) {
       // Neither a row version nor a checkpoint can hold it; recorded at -infinity.
-      failures.push({ doc, version, error: tooEarly(pair) });
+      failures.push({ id, version, error: tooEarly(pair) });
       continue;
     }
     // Sorted by cursor: the last valid one is the highest.
     checkpoint = version;
     try {
-      rows.push({ doc, version, json: buildRowJson(doc, spec, version) });
+      rows.push({ id, version, json: rowJson(pair, spec, doc, version) });
     } catch (err) {
-      failures.push({ doc, version, error: errorText(err) });
+      failures.push({ id, version, error: errorText(err) });
     }
   }
   if (rows.length === 0 && failures.length === 0) return result;
@@ -318,7 +349,7 @@ async function writeBatch(
       await pg.query('RELEASE SAVEPOINT rows');
       const [only] = part;
       if (part.length === 1 && only !== undefined) {
-        failures.push({ doc: only.doc, version: only.version, error: dataErrorText(err) });
+        failures.push({ id: only.id, version: only.version, error: dataErrorText(err) });
         return;
       }
       const middle = Math.ceil(part.length / 2);
@@ -333,7 +364,7 @@ async function writeBatch(
     // violation is found while the bad row can still be isolated, not at COMMIT.
     await pg.query('SET CONSTRAINTS ALL IMMEDIATE');
     for (const part of bySize(rows)) await apply(part);
-    await recordFailures(pg, pair, failures);
+    await recordFailures(pg, pair, failures, secrets);
     await clearFailures(pg, pair, succeeded);
     // Undefined when the batch held only cursors before PostgreSQL's range.
     if (checkpoint !== undefined) {
@@ -393,13 +424,17 @@ export function bySize<T extends { json: string }>(
  * A document read twice in one batch (updated while the scan ran) appears once,
  * with its latest version; a newer recorded failure is never replaced by an older one.
  */
-async function recordFailures(pg: Client, pair: Pair, failures: readonly Failure[]): Promise<void> {
+async function recordFailures(
+  pg: Client,
+  pair: Pair,
+  failures: readonly Failure[],
+  secrets: readonly string[],
+): Promise<void> {
   if (failures.length === 0) return;
   const latest = new Map<string, Failure>();
   for (const failure of failures) {
-    const id = documentId(failure.doc);
-    const seen = latest.get(id);
-    if (seen === undefined || seen.version <= failure.version) latest.set(id, failure);
+    const seen = latest.get(failure.id);
+    if (seen === undefined || seen.version <= failure.version) latest.set(failure.id, failure);
   }
   await pg.query(
     `INSERT INTO mongo_pg_sync.failed_documents AS f
@@ -414,9 +449,21 @@ async function recordFailures(pg: Client, pair: Pair, failures: readonly Failure
       pair.table,
       [...latest.keys()],
       [...latest.values()].map((f) => cursorText(f.version)),
-      [...latest.values()].map((f) => f.error),
+      [...latest.values()].map((f) => storedErrorText(f.error, secrets)),
     ],
   );
+}
+
+/**
+ * The text stored in failed_documents.error. Every NUL is removed first:
+ * PostgreSQL refuses U+0000 in text, which would fail the pair at the same
+ * document on every run, and a NUL inside a connection string would hide it
+ * from redact(). Then connection strings and passwords become "***": a
+ * converter can read them from the environment, and PostgreSQL quotes a
+ * rejected value in some messages.
+ */
+export function storedErrorText(text: string, secrets: readonly string[]): string {
+  return redact(text.replaceAll('\u0000', ''), secrets);
 }
 
 /** Runs after recordFailures: a version that succeeded clears failures of itself and older versions only. */
@@ -434,7 +481,7 @@ async function clearFailures(
     [
       pair.source,
       pair.table,
-      succeeded.map((r) => documentId(r.doc)),
+      succeeded.map((r) => r.id),
       succeeded.map((r) => timestampText(r.version)),
     ],
   );
@@ -447,6 +494,116 @@ function cursorText(version: Date): string {
 
 function tooEarly(pair: Pair): string {
   return `cursor "${pair.cursor}" is a date before 4714-11-24 BC, the earliest timestamptz of PostgreSQL`;
+}
+
+/**
+ * The row of one document. For a "convert" entry, every fault of the converter
+ * becomes an error of this document only, named after the converter.
+ */
+function rowJson(pair: Pair, spec: RowSpec, doc: Document, version: Date): string {
+  if (pair.convert === undefined) return buildRowJson(doc, spec, version);
+  try {
+    return buildRowJson(convertDocument(pair.convert, doc), spec, version);
+  } catch (err) {
+    throw new RowError(`converter "${pair.convert.name}": ${errorText(err)}`);
+  }
+}
+
+/** Calls convert() and checks that it returned a plain object of declared columns. */
+function convertDocument(convert: ConvertSpec, doc: Document): Record<string, unknown> {
+  let result: unknown;
+  try {
+    result = convert.converter.convert(doc, convert.params);
+  } catch (err) {
+    throw new RowError(`convert() threw: ${errorText(err)}`);
+  }
+  const fault = settlePromises(result);
+  if (fault !== undefined) throw new RowError(fault);
+  if (!isPlainObject(result)) {
+    throw new RowError(`convert() must return a plain object, got ${describeResult(result)}`);
+  }
+  const undeclared = Object.keys(result).filter((c) => !convert.columns.includes(c));
+  if (undeclared.length > 0) {
+    throw new RowError(
+      `convert() returned columns that columns() does not declare: ${quoteList(undeclared)}`,
+    );
+  }
+  return result;
+}
+
+/**
+ * Gives every Promise reachable from a converter's result a rejection handler,
+ * before any check can fail the document: a rejection without one, now or
+ * later, ends the process. "Reachable" covers own properties of any object,
+ * array elements, Map keys and values, and Set elements. Returns the fault to
+ * report, if any: the first Promise or Set found (breadth first, so a
+ * top-level column before a nested one), a getter or a Proxy. Getters and Proxies are
+ * faults because they run converter code on every read and can answer
+ * differently each time; the walk does not run them. Never throws, uses no
+ * recursion (deep values cannot overflow the stack), and visits each object
+ * once (a cyclic value ends).
+ */
+function settlePromises(result: unknown): string | undefined {
+  let fault: string | undefined;
+  const queue: { value: unknown; column: string | undefined }[] = [
+    { value: result, column: undefined },
+  ];
+  const seen = new Set<unknown>();
+  try {
+    for (let i = 0; i < queue.length; i++) {
+      const { value, column } = queue[i] as (typeof queue)[number];
+      if ((typeof value !== 'object' && typeof value !== 'function') || value === null) continue;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      if (types.isProxy(value)) {
+        fault ??= 'convert() returned a Proxy; it must return plain data';
+        continue;
+      }
+      if (types.isPromise(value)) {
+        void Promise.prototype.then.call(value, undefined, () => undefined);
+        fault ??=
+          column === undefined
+            ? 'convert() returned a Promise; it must return the row synchronously, as a plain object'
+            : `column "${column}" holds a Promise; convert() must return the row synchronously, without a Promise in it`;
+      }
+      // Only numbers inside, and possibly very many.
+      if (types.isArrayBufferView(value)) continue;
+      // The properties of the result itself are its columns.
+      const childColumn = (key: string | symbol) =>
+        column ?? (i === 0 && isPlainObject(value) ? String(key) : undefined);
+      if (types.isMap(value)) {
+        Map.prototype.forEach.call(value, (v: unknown, k: unknown) => {
+          queue.push({ value: k, column }, { value: v, column });
+        });
+      } else if (types.isSet(value)) {
+        // Extended JSON keeps nothing of a Set: it would be stored as {}. A
+        // Set as the result itself fails the plain-object check instead.
+        if (column !== undefined)
+          fault ??= `column "${column}" holds a Set, which cannot be stored`;
+        Set.prototype.forEach.call(value, (v: unknown) => queue.push({ value: v, column }));
+      }
+      for (const key of Reflect.ownKeys(value)) {
+        const property = Reflect.getOwnPropertyDescriptor(value, key);
+        if (property === undefined) continue;
+        if ('value' in property) {
+          queue.push({ value: property.value, column: childColumn(key) });
+        } else {
+          fault ??= 'convert() returned an object with a getter; it must return plain data';
+        }
+      }
+    }
+  } catch (err) {
+    fault ??= `convert() returned a value that cannot be read: ${errorText(err)}`;
+  }
+  return fault;
+}
+
+function describeResult(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (Array.isArray(value)) return 'an array';
+  if (typeof value === 'object')
+    return 'an object that is not plain (a class instance, Map, Date, ...)';
+  return `a ${typeof value}`;
 }
 
 function documentId(doc: Document): string {

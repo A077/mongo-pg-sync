@@ -1,0 +1,21 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "primary",
+    "sources": { "mutating": { "collection": "mutating", "cursor": "updatedAt" } }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "mutated": {
+        "key": ["id"],
+        "from": [{ "source": "mutating", "convert": { "name": "mutates" } }]
+      },
+      "mutated_copy": {
+        "key": ["id"],
+        "from": [{ "source": "mutating", "map": { "id": "_id", "v": "v" } }]
+      }
+    }
+  },
+  "syncOrder": [["mutating"]]
+}

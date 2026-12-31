@@ -68,7 +68,7 @@ async function sync(
       client,
       db,
       pair,
-      { batchSize: options.batchSize ?? 1000, readPreference: 'secondaryPreferred' },
+      { batchSize: options.batchSize ?? 1000, readPreference: 'secondaryPreferred', secrets: [] },
       options.signal ?? never(),
     );
   } finally {
@@ -714,7 +714,7 @@ describe('failed documents', () => {
       client,
       db,
       pair,
-      { batchSize: 10, readPreference: 'primary' },
+      { batchSize: 10, readPreference: 'primary', secrets: [] },
       never(),
     ).then(
       () => 'resolved',
@@ -752,7 +752,7 @@ describe('abort', () => {
         client,
         db,
         pair,
-        { batchSize: 2, readPreference: 'primary' },
+        { batchSize: 2, readPreference: 'primary', secrets: [] },
         controller.signal,
       );
       await waitForLockWait(admin, 'sync-abort');

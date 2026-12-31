@@ -3,12 +3,11 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { StartedMongoDBContainer } from '@testcontainers/mongodb';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
-import { MongoClient, type Db, type Filter } from 'mongodb';
+import { MongoClient, ObjectId, type Db, type Filter } from 'mongodb';
 import type { Client } from 'pg';
 import { main } from '../../src/cli';
-import { parseConfig, readConfigFile, type Config } from '../../src/config';
 import { MONGO_CLIENT_OPTIONS, connectMongo } from '../../src/mongo';
-import { pairsInOrder, unresolvedFailures } from '../../src/sync';
+import { unresolvedFailures } from '../../src/sync';
 import { MONGO_DATABASE, MONGO_PASSWORD, MONGO_USER, mongoUri, startMongo } from './mongo';
 import { connect, startPostgres, waitForLockWait, waitForNoBackend } from './pg';
 
@@ -60,12 +59,6 @@ function byId(id: string): Filter<AnyDoc> {
 
 function coll(name: string) {
   return db.collection<AnyDoc>(name);
-}
-
-function peopleConfig(): Config {
-  const parsed = parseConfig(readConfigFile(PEOPLE_CONFIG));
-  if (!parsed.ok) throw new Error('fixture config is invalid');
-  return parsed.config;
 }
 
 async function rows(sql: string): Promise<Record<string, unknown>[]> {
@@ -217,7 +210,14 @@ describe('run command', () => {
       await admin.query('DROP TRIGGER refuse ON names; DROP FUNCTION refuse()');
     }
     expect(await rows("SELECT id FROM names WHERE id = 't2'")).toEqual([]);
-    expect(await unresolvedFailures(admin, pairsInOrder(peopleConfig()).flat())).toEqual([]);
+    expect(
+      await unresolvedFailures(admin, [
+        { source: 'teams', table: 'teams' },
+        { source: 'teams', table: 'names' },
+        { source: 'people', table: 'people' },
+        { source: 'people', table: 'names' },
+      ]),
+    ).toEqual([]);
   });
 
   it('stops before the first pair when the signal is already aborted, and exits 0', async () => {
@@ -237,13 +237,79 @@ describe('run command', () => {
     expect(result.out.slice(2, 3)).toEqual(['PostgreSQL checks: 3 problems']);
   });
 
-  it('refuses a config with "convert" entries; validate still accepts it', async () => {
+  it('runs the example config: customers, then orders and visits into actions through a converter', async () => {
     expect((await runCli(['validate', '--config', CONVERT_CONFIG], env)).code).toBe(0);
-    const result = await runCli(['run', '--config', CONVERT_CONFIG], env);
-    expect(result.code).toBe(1);
-    expect(result.err).toEqual([
-      'run does not support "convert" entries yet: postgres.tables.actions.from[0].convert, postgres.tables.actions.from[1].convert; use "map"',
+    await coll('customers').insertMany([
+      { _id: 'c1', address: { country: 'AM' }, updatedAt: at(1) },
+      { _id: 'c2', updatedAt: at(2) },
     ]);
+    await coll('orders').insertMany([
+      { _id: new ObjectId('65a1b2c3d4e5f60718293a4b'), total: 5, updatedAt: at(3) },
+      { _id: 'o2', total: 7, createdAt: at(1), updatedAt: at(4) },
+    ]);
+    // Visits have no updatedAt: their cursor and time are createdAt.
+    await coll('visits').insertMany([
+      { _id: 7, page: '/', createdAt: at(5) },
+      { _id: 'v2', page: '/about', createdAt: at(6) },
+    ]);
+
+    const first = await runCli(['run', '--config', CONVERT_CONFIG], env);
+    expect(first).toMatchObject({ code: 0, err: [] });
+    expect(first.out.slice(3)).toEqual([
+      'customers -> customers: read 2, written 2, unchanged or older 0, failed 0',
+      'orders -> actions: read 2, written 2, unchanged or older 0, failed 0',
+      'visits -> actions: read 2, written 2, unchanged or older 0, failed 0',
+    ]);
+
+    const orders = await coll('orders').find().toArray();
+    const visits = await coll('visits').find().toArray();
+    const expected = [
+      ...orders.map((d) => ({
+        source: 'order',
+        source_id: String(d._id),
+        occurred_at: d.updatedAt,
+        _sync_version: d.updatedAt,
+        _sync_source: 'orders',
+      })),
+      ...visits.map((d) => ({
+        source: 'visit',
+        source_id: String(d._id),
+        occurred_at: d.createdAt,
+        _sync_version: d.createdAt,
+        _sync_source: 'visits',
+      })),
+    ].sort((a, b) => (a.source + a.source_id < b.source + b.source_id ? -1 : 1));
+    const actions = 'SELECT * FROM actions ORDER BY source, source_id';
+    expect(await rows(actions)).toEqual(expected);
+    const customers = await coll('customers')
+      .find({}, { sort: { _id: 1 } })
+      .toArray();
+    expect(await rows('SELECT * FROM customers ORDER BY id')).toEqual(
+      customers.map((d) => ({
+        id: d._id,
+        country: (d.address as { country?: string } | undefined)?.country ?? null,
+        _sync_version: d.updatedAt,
+        _sync_source: 'customers',
+      })),
+    );
+
+    const xmin = 'SELECT xmin::text, * FROM {t} ORDER BY 2, 3';
+    const before = [
+      await rows(xmin.replace('{t}', 'actions')),
+      await rows(xmin.replace('{t}', 'customers')),
+    ];
+    const second = await runCli(['run', '--config', CONVERT_CONFIG], env);
+    expect(second.code).toBe(0);
+    // The documents at each checkpoint are read again and rewrite nothing.
+    expect(second.out.slice(3)).toEqual([
+      'customers -> customers: read 1, written 0, unchanged or older 1, failed 0',
+      'orders -> actions: read 1, written 0, unchanged or older 1, failed 0',
+      'visits -> actions: read 1, written 0, unchanged or older 1, failed 0',
+    ]);
+    expect([
+      await rows(xmin.replace('{t}', 'actions')),
+      await rows(xmin.replace('{t}', 'customers')),
+    ]).toEqual(before);
   });
 
   it('reports wrong usage with exit code 2', async () => {

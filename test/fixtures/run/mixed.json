@@ -1,0 +1,26 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "primary",
+    "sources": {
+      "mx_map": { "collection": "mx_map", "cursor": "updatedAt" },
+      "mx_conv": { "collection": "mx_conv", "cursor": "updatedAt" }
+    }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "mixed": {
+        "key": ["source", "id"],
+        "from": [
+          { "source": "mx_map", "map": { "source": "kind", "id": "_id", "v": "v" } },
+          {
+            "source": "mx_conv",
+            "convert": { "name": "tagged", "params": { "source": "converted" } }
+          }
+        ]
+      }
+    }
+  },
+  "syncOrder": [["mx_map", "mx_conv"]]
+}

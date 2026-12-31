@@ -26,6 +26,18 @@ for each syncOrder group, in order
 
 If a pair fails, its group finishes and later groups do not start in that cycle.
 
+Each pair of the running group has its own PostgreSQL connection, closed when
+the pair ends. The connections of a group are opened one after another before
+its pairs start: PostgreSQL's connection limits are approximate for backends
+that start together, so two simultaneous connections can both be refused where
+one would fit. The connection that validated
+the config stays open: it creates the control tables before the first group and
+counts unresolved failures after the last. At most (largest group, counted in
+pairs) + 1 connections are open at once. A pair whose connection cannot be
+opened (for example at `max_connections`) is a failed pair. A group's lines are
+printed when the whole group has finished, in config order, so the output does
+not depend on timing.
+
 ## Configuration
 
 Changes from the first draft: a `sync` block with timing settings, and
@@ -125,6 +137,7 @@ another row. Values follow these rules, at any depth:
 | String stored with invalid UTF-8 | U+FFFD in place of the bad bytes (the driver reads without UTF-8 validation) | the same, as a JSON string |
 | Binary subtype 4 (UUID) | uuid text | UUID string |
 | Other binary | bytea | base64 string |
+| Buffer or Uint8Array (from a converter) | as other binary: bytea | base64 string |
 | Object or array | JSON text | JSON |
 | Array, in an array column (`text[]`, `int[]`, `bytea[]`, ...) | a PostgreSQL array; each element by the rules of this column, nested arrays as further dimensions | - |
 | Anything else (Timestamp, regular expression, ...) | canonical Extended JSON | canonical Extended JSON |
@@ -138,6 +151,40 @@ parameters per statement, and columns that are not written keep their
 defaults (`json_populate_record` would run every other column's input with
 NULL, which a `NOT NULL` domain refuses).
 
+**Converters.** For a `convert` entry the row is the plain object returned by
+`convert(doc, params)`. The columns written are the ones `columns(params)`
+returned at startup validation; a declared column missing from the result gives
+NULL, and a NULL key column makes the document fail, as for `map`. Returned
+values follow the table above, for every column kind; a BSON Binary keeps its
+own rules. Without the Buffer rule, a bytea column would accept a Buffer's
+Extended JSON text as bytes without a word. `_id`, the cursor value and the
+version are copied before `convert` runs, so a converter that changes the
+document (even the cursor's Date object in place) cannot move the checkpoint or
+change a version.
+
+A converter fault concerns one document, which is recorded as failed while its
+neighbours are saved: `convert` throws (any value), returns something that is
+not a plain object (null, an array, a Promise), returns a column it did not
+declare, or returns a function, symbol, Set or Promise value, at any depth (a
+Promise there is usually a missing `await`). A getter or a Proxy anywhere in the
+result is a fault too: it runs converter code on every read. Before any of
+these checks, every Promise in the returned value (also in Map keys and values,
+Set elements and properties of objects that are not plain) gets a rejection
+handler, so its later rejection cannot end the process, whichever fault is
+reported. A cyclic result fails its document. Converters run synchronously
+inside the tool's process: an exception or a rejection that a converter starts
+without returning it (a timer, an event handler, a Promise reachable only
+through a Proxy or a getter) ends the process as Node does.
+
+**Several sources, one table.** Each (source, table) pair has its own checkpoint
+and failures, and `_sync_source` names the source of each row. The version rule
+does not look at the source: if two sources produce the same key, the row holds
+the newer version, whichever source it came from. To keep one row per source,
+the key must include the source, as `["source", "source_id"]` in the example.
+At equal versions `_sync_source` is one of the compared values, so the two rows
+always differ, and each source overwrites the other's row on every re-read of
+the overlap.
+
 **Upsert.** `INSERT ... ON CONFLICT (key) DO UPDATE` applies only if the incoming
 version is newer, or equal with different values (compared by their text form,
 so json columns work). Older versions are ignored, and re-reading the overlap
@@ -148,6 +195,16 @@ order.
 **Checkpoint.** One per (source, table), holding the cursor value of the last
 document committed. It is saved in the batch transaction and never moves back
 (`GREATEST` with the stored value, also against an older or concurrent run).
+
+**Pairs at the same time.** The pairs of a group write in parallel. Checkpoints
+and failed documents of a pair are rows that no other pair of a run writes. In
+a target table fed by several sources, the upsert's row locks order the
+writers: a conflicting insert waits for the other transaction, then applies the
+version condition to the committed row, so the newer version wins in any order.
+The statement inserts its rows in key order, so two single-statement batches
+lock the rows of one table in the same order. A batch that runs several
+statements (split by size, or halved after a data error) may not; a deadlock
+(40P01) then fails one pair, like any other infrastructure error.
 
 ### Replication lag and late writes
 
@@ -179,7 +236,7 @@ And a write later than margin + overlap is found only by a full re-read
 
 ### Failed documents
 
-If conversion throws, or PostgreSQL rejects the row's data (SQLSTATE class 22,
+If conversion fails (a `map` key column is NULL, or a converter fault), or PostgreSQL rejects the row's data (SQLSTATE class 22,
 data exception, class 23, integrity constraint violation, or 54000, as for a
 value over the index row size), the document is written
 to `failed_documents` with source, table, `_id` as canonical Extended JSON,
@@ -189,8 +246,8 @@ under savepoints until each bad row stands alone: one bad row in 1000 costs at
 most 21 upsert statements (one, then two per halving). Deferrable constraints
 are switched to immediate inside the batch transaction, so a deferred foreign
 key fails on its row, not at COMMIT. Connection and other infrastructure
-errors are not document failures: they roll the batch back and end the run with
-an error.
+errors, a deadlock (40P01) included, are not document failures: they roll the
+batch back and fail the pair. There is no automatic retry.
 
 A cursor date before 4714-11-24 BC, the earliest `timestamptz`, cannot be a row
 version or a checkpoint. Such a document is recorded with cursor `-infinity`
@@ -202,6 +259,22 @@ Document contents are not stored on purpose. The error is the SQLSTATE and
 PostgreSQL's message, without its detail ("Failing row contains ...", "Key
 (...)=(...)") and context. Some messages quote the rejected value themselves
 (`invalid input syntax for type integer: "abc"`); those are stored as they are.
+A converter fault is stored as `converter "<name>": ` followed by what went
+wrong, with the text of what `convert` threw. Every error is cleaned before it
+is stored: first each NUL character is removed (PostgreSQL refuses U+0000 in
+text, which would fail the pair at the same document on every run), then both
+connection strings and their passwords are replaced with `***` (a converter can
+read them from the environment, and a quoted value may be one), in any letter
+case, longest first. In this order, a NUL inside a connection string cannot hide
+it.
+
+The line printed for a failed pair is redacted the same way. There the letter
+case matters: an error that is not a data error (class 42, such as 42P01 for a
+regclass column) is not recorded as a failed document, it fails the pair and is
+printed. PostgreSQL folds an unquoted name to lower case before quoting it in
+such a message (`relation "postgres://u:secretpw@h/db" does not exist`), and
+cuts the name to 63 bytes: when the cut falls inside a password, the printed
+line keeps the beginning of the password, up to the cut.
 
 A failure is removed when the same or a newer version of the document later
 succeeds. `run --retry-failed` re-reads recorded documents by `_id`, for use
@@ -216,8 +289,9 @@ a document is counted as skipped. Neither kind is copied or recorded;
 
 ### Shutdown
 
-On SIGTERM or SIGINT: stop reading, finish the batch being committed, close
-connections, exit with code 0. A second signal, or a hard kill, ends the process
+On SIGTERM or SIGINT: every running pair stops reading and finishes the batch
+being committed; later groups do not start; connections are closed; exit with
+code 0. A second signal, or a hard kill, ends the process
 at once; PostgreSQL rolls back the open transaction.
 
 ## CLI

@@ -49,3 +49,42 @@ export async function waitForNoBackend(admin: Client, applicationName: string): 
   }
   throw new Error(`a backend of ${applicationName} is still there after 30 s`);
 }
+
+/** Polls until check() is true; fails with `what` after 30 s. */
+export async function until(what: string, check: () => Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`not within 30 s: ${what}`);
+}
+
+/**
+ * Waits until a backend of mongo-pg-sync waits for a lock in the upsert into
+ * this table; returns its pid. All pairs share one application_name, so the
+ * statement tells them apart.
+ */
+export async function waitForUpsertLockWait(admin: Client, table: string): Promise<number> {
+  let pid: number | undefined;
+  await until(`an upsert into ${table} waits for a lock`, async () => {
+    const { rows } = await admin.query<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity
+        WHERE application_name = 'mongo-pg-sync' AND wait_event_type = 'Lock'
+          AND state = 'active' AND query LIKE $1`,
+      [`INSERT INTO "${table}" AS target%`],
+    );
+    pid = rows[0]?.pid;
+    return pid !== undefined;
+  });
+  return pid as number;
+}
+
+/** Backends with this application_name. */
+export async function backendCount(admin: Client, applicationName: string): Promise<number> {
+  const { rows } = await admin.query<{ n: number }>(
+    'SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1',
+    [applicationName],
+  );
+  return rows[0]?.n ?? 0;
+}
