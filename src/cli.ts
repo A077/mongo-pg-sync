@@ -1,14 +1,19 @@
 #!/usr/bin/env node
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { ConfigFileError, parseConfig, readConfigFile } from './config';
+import type { Db } from 'mongodb';
+import type { Client } from 'pg';
+import { ConfigFileError, parseConfig, readConfigFile, type Config } from './config';
 import { convertersDir } from './converters';
+import { connectMongo } from './mongo';
 import { connectPostgres, validatePostgres } from './postgres';
-import type { Problem } from './problem';
+import { formatPath, type Problem } from './problem';
 import { connectionSecrets, errorText, redact, wholeStringSecrets } from './secrets';
+import { ensureControlTables, pairsInOrder, syncPair, unresolvedFailures } from './sync';
 import { validateOffline } from './validate-offline';
 
-export const USAGE = 'usage: mongo-pg-sync validate --config <path> [--offline]';
+export const USAGE =
+  'usage: mongo-pg-sync validate --config <path> [--offline] | mongo-pg-sync run --config <path>';
 
 export interface Output {
   out(line: string): void;
@@ -19,11 +24,16 @@ const EXIT_OK = 0;
 const EXIT_INVALID = 1;
 const EXIT_USAGE = 2;
 
-/** Runs the CLI and returns the exit code: 0 valid, 1 invalid or unreachable, 2 wrong usage. */
+/**
+ * Runs the CLI and returns the exit code: 0 success, 1 invalid config, unreachable
+ * database, failed pair or unresolved failed documents, 2 wrong usage. An aborted
+ * signal makes run stop before its next batch.
+ */
 export async function main(
   argv: readonly string[],
   env: NodeJS.ProcessEnv,
   output: Output,
+  signal: AbortSignal = new AbortController().signal,
 ): Promise<number> {
   // Whole connection strings are cut from every line, whatever its source (a
   // converter's error, a config value). Password pieces are cut only from pg's
@@ -47,10 +57,14 @@ export async function main(
       safe.err(USAGE);
       return EXIT_USAGE;
     }
-    return await validate(args.config, args.offline, env, safe, (uris) => {
+    const setConnectionStrings = (uris: string[]) => {
       wholeStrings = uris.flatMap(wholeStringSecrets);
       allSecrets = uris.flatMap(connectionSecrets);
-    });
+    };
+    if (args.command === 'run') {
+      return await run(args.config, env, safe, signal, setConnectionStrings, () => allSecrets);
+    }
+    return await validate(args.config, args.offline, env, safe, setConnectionStrings);
   } catch (err) {
     // Last resort: no stack, and the text may come from anywhere.
     safe.err(redact(`unexpected error: ${errorText(err)}`, allSecrets));
@@ -58,7 +72,13 @@ export async function main(
   }
 }
 
-function parseCommandLine(argv: readonly string[]): { config: string; offline: boolean } | string {
+interface CommandLine {
+  command: 'validate' | 'run';
+  config: string;
+  offline: boolean;
+}
+
+function parseCommandLine(argv: readonly string[]): CommandLine | string {
   let parsed;
   try {
     parsed = parseArgs({
@@ -73,12 +93,13 @@ function parseCommandLine(argv: readonly string[]): { config: string; offline: b
   }
   const [command, ...extra] = parsed.positionals;
   if (command === undefined) return 'missing command';
-  if (command !== 'validate') return `unknown command "${command}"`;
+  if (command !== 'validate' && command !== 'run') return `unknown command "${command}"`;
   if (extra.length > 0) return `unexpected argument "${extra.join(' ')}"`;
   if (parsed.values.config === undefined || parsed.values.config === '') {
     return 'missing --config <path>';
   }
-  return { config: parsed.values.config, offline: parsed.values.offline };
+  if (command === 'run' && parsed.values.offline) return '--offline is only for validate';
+  return { command, config: parsed.values.config, offline: parsed.values.offline };
 }
 
 async function validate(
@@ -88,6 +109,31 @@ async function validate(
   output: Output,
   setConnectionStrings: (uris: string[]) => void,
 ): Promise<number> {
+  const checked = await checkConfig(configArg, offline, env, output, setConnectionStrings);
+  if (!checked.ok) return checked.code;
+  if (checked.client === null) {
+    output.out('Config is valid (offline checks only).');
+    return EXIT_OK;
+  }
+  await checked.client.end().catch(() => undefined);
+  output.out('Config is valid.');
+  return EXIT_OK;
+}
+
+type Checked = { ok: true; config: Config; client: Client | null } | { ok: false; code: number };
+
+/**
+ * Both validation steps; on success the PostgreSQL connection stays open for
+ * the caller (null with offline), so run writes through the connection whose
+ * search_path resolved the tables.
+ */
+async function checkConfig(
+  configArg: string,
+  offline: boolean,
+  env: NodeJS.ProcessEnv,
+  output: Output,
+  setConnectionStrings: (uris: string[]) => void,
+): Promise<Checked> {
   const configPath = resolve(configArg);
   output.out(`Config: ${configPath}`);
 
@@ -97,7 +143,7 @@ async function validate(
   } catch (err) {
     if (err instanceof ConfigFileError) {
       output.err(err.message);
-      return EXIT_INVALID;
+      return { ok: false, code: EXIT_INVALID };
     }
     throw err;
   }
@@ -107,7 +153,7 @@ async function validate(
     printProblems(output, 'Offline checks', parsed.problems);
     output.out('  (the other offline checks need a valid config shape and did not run)');
     output.out('PostgreSQL checks: skipped, fix the problems above first');
-    return EXIT_INVALID;
+    return { ok: false, code: EXIT_INVALID };
   }
   const config = parsed.config;
   setConnectionStrings(
@@ -121,27 +167,132 @@ async function validate(
   printProblems(output, 'Offline checks', offlineResult.problems);
   if (offlineResult.problems.length > 0) {
     output.out('PostgreSQL checks: skipped, fix the problems above first');
-    return EXIT_INVALID;
+    return { ok: false, code: EXIT_INVALID };
   }
   if (offline) {
     output.out('PostgreSQL checks: skipped (--offline)');
-    output.out('Config is valid (offline checks only).');
-    return EXIT_OK;
+    return { ok: true, config, client: null };
   }
 
   const connection = await connectPostgres(config.postgres.uriEnv, env);
   if (!connection.ok) {
     output.out(`PostgreSQL checks: not run: ${connection.message}`);
+    return { ok: false, code: EXIT_INVALID };
+  }
+  let problems: Problem[];
+  try {
+    problems = await validatePostgres(connection.client, offlineResult.tables);
+  } catch (err) {
+    await connection.client.end().catch(() => undefined);
+    throw err;
+  }
+  printProblems(output, 'PostgreSQL checks', problems);
+  if (problems.length > 0) {
+    await connection.client.end().catch(() => undefined);
+    return { ok: false, code: EXIT_INVALID };
+  }
+  return { ok: true, config, client: connection.client };
+}
+
+async function run(
+  configArg: string,
+  env: NodeJS.ProcessEnv,
+  output: Output,
+  signal: AbortSignal,
+  setConnectionStrings: (uris: string[]) => void,
+  secrets: () => string[],
+): Promise<number> {
+  const checked = await checkConfig(configArg, false, env, output, setConnectionStrings);
+  if (!checked.ok) return checked.code;
+  const { config } = checked;
+  const pg = checked.client as Client;
+  try {
+    const converted = Object.entries(config.postgres.tables).flatMap(([table, spec]) =>
+      spec.from.flatMap((entry, index) =>
+        entry.convert === undefined
+          ? []
+          : [formatPath(['postgres', 'tables', table, 'from', index, 'convert'])],
+      ),
+    );
+    if (converted.length > 0) {
+      output.err(`run does not support "convert" entries yet: ${converted.join(', ')}; use "map"`);
+      return EXIT_INVALID;
+    }
+
+    const mongo = await connectMongo(config.mongo.uriEnv, env);
+    if (!mongo.ok) {
+      output.out(`MongoDB: not connected: ${mongo.message}`);
+      return EXIT_INVALID;
+    }
+    try {
+      return await runPairs(config, pg, mongo.db, output, signal, secrets);
+    } finally {
+      await mongo.client.close().catch(() => undefined);
+    }
+  } finally {
+    await pg.end().catch(() => undefined);
+  }
+}
+
+async function runPairs(
+  config: Config,
+  pg: Client,
+  db: Db,
+  output: Output,
+  signal: AbortSignal,
+  secrets: () => string[],
+): Promise<number> {
+  await ensureControlTables(pg);
+  const groups = pairsInOrder(config);
+  let failedPair = false;
+  let groupsRun = 0;
+  for (const group of groups) {
+    groupsRun++;
+    for (const pair of group) {
+      if (signal.aborted) break;
+      const name = `${pair.source} -> ${pair.table}`;
+      try {
+        const r = await syncPair(
+          pg,
+          db,
+          pair,
+          { batchSize: config.sync.batchSize, readPreference: config.mongo.readPreference },
+          signal,
+        );
+        const skipped = r.skipped > 0 ? `, skipped ${String(r.skipped)} (cursor not a date)` : '';
+        output.out(
+          `${name}: read ${String(r.read)}, written ${String(r.written)}, ` +
+            `unchanged or older ${String(r.unchanged)}, failed ${String(r.failed)}${skipped}`,
+        );
+      } catch (err) {
+        // Password pieces are cut from the driver's text, as in connectPostgres,
+        // but not from the pair name, which comes from the config.
+        output.out(`${name}: error: ${redact(errorText(err), secrets())}`);
+        failedPair = true;
+      }
+    }
+    // The group finishes; later groups do not start.
+    if (failedPair || signal.aborted) break;
+  }
+  if (signal.aborted && !failedPair) {
+    output.out('Stopped by a signal; the remaining pairs did not run.');
+    return EXIT_OK;
+  }
+  if (failedPair) {
+    output.out(
+      groupsRun < groups.length ? 'A pair failed; later groups did not run.' : 'A pair failed.',
+    );
     return EXIT_INVALID;
   }
-  try {
-    const problems = await validatePostgres(connection.client, offlineResult.tables);
-    printProblems(output, 'PostgreSQL checks', problems);
-    if (problems.length > 0) return EXIT_INVALID;
-  } finally {
-    await connection.client.end().catch(() => undefined);
+  const unresolved = await unresolvedFailures(pg, groups.flat());
+  if (unresolved.length > 0) {
+    const count = unresolved.reduce((sum, u) => sum + u.count, 0);
+    const per = unresolved.map((u) => `${u.source} -> ${u.table}: ${String(u.count)}`).join(', ');
+    output.out(
+      `Unresolved failed documents: ${String(count)} (${per}); see mongo_pg_sync.failed_documents`,
+    );
+    return EXIT_INVALID;
   }
-  output.out('Config is valid.');
   return EXIT_OK;
 }
 
@@ -155,10 +306,23 @@ function printProblems(output: Output, step: string, problems: readonly Problem[
 }
 
 if (require.main === module) {
-  void main(process.argv.slice(2), process.env, {
-    out: (line) => process.stdout.write(`${line}\n`),
-    err: (line) => process.stderr.write(`${line}\n`),
-  }).then((code) => {
+  // once: a second signal gets Node's default handling and ends the process at
+  // once; PostgreSQL then rolls back the open transaction.
+  const controller = new AbortController();
+  const stop = () => {
+    controller.abort();
+  };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  void main(
+    process.argv.slice(2),
+    process.env,
+    {
+      out: (line) => process.stdout.write(`${line}\n`),
+      err: (line) => process.stderr.write(`${line}\n`),
+    },
+    controller.signal,
+  ).then((code) => {
     process.exitCode = code;
   });
 }

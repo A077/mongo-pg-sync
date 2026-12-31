@@ -1,0 +1,15 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "primary",
+    "sources": { "crash": { "collection": "crash", "cursor": "updatedAt" } }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "crash": { "key": ["id"], "from": [{ "source": "crash", "map": { "id": "_id", "v": "v" } }] }
+    }
+  },
+  "syncOrder": [["crash"]],
+  "sync": { "batchSize": 2 }
+}

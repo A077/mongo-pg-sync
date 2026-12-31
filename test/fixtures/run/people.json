@@ -1,0 +1,30 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "secondaryPreferred",
+    "sources": {
+      "people": { "collection": "people", "cursor": "updatedAt" },
+      "teams": { "collection": "teams", "cursor": "updatedAt" }
+    }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "people": {
+        "key": ["id"],
+        "from": [
+          { "source": "people", "map": { "id": "_id", "age": "age", "city": "address.city" } }
+        ]
+      },
+      "teams": { "key": ["id"], "from": [{ "source": "teams", "map": { "id": "_id" } }] },
+      "names": {
+        "key": ["source", "id"],
+        "from": [
+          { "source": "people", "map": { "source": "kind", "id": "_id" } },
+          { "source": "teams", "map": { "source": "kind", "id": "_id" } }
+        ]
+      }
+    }
+  },
+  "syncOrder": [["teams"], ["people"]]
+}
