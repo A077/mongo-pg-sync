@@ -1,0 +1,7 @@
+dist/
+coverage/
+package-lock.json
+# Deliberately malformed or BOM-prefixed inputs for the config reader tests.
+test/fixtures/files/
+# Hand-formatted; prettier would widen its tables to the longest cell.
+docs/design.md
