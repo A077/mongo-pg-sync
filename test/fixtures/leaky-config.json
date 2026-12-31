@@ -1,0 +1,67 @@
+{
+  "mongo": {
+    "uriEnv": "MONGO_URI",
+    "readPreference": "secondaryPreferred",
+    "sources": {
+      "customers": {
+        "collection": "customers",
+        "cursor": "updatedAt"
+      },
+      "orders": {
+        "collection": "orders",
+        "cursor": "updatedAt"
+      },
+      "visits": {
+        "collection": "visits",
+        "cursor": "createdAt"
+      }
+    }
+  },
+  "postgres": {
+    "uriEnv": "PG_URI",
+    "tables": {
+      "customers": {
+        "key": ["id"],
+        "from": [
+          {
+            "source": "customers",
+            "convert": {
+              "name": "leaksUri"
+            }
+          }
+        ]
+      },
+      "actions": {
+        "key": ["source", "source_id"],
+        "from": [
+          {
+            "source": "orders",
+            "convert": {
+              "name": "toAction",
+              "params": {
+                "type": "order"
+              }
+            }
+          },
+          {
+            "source": "visits",
+            "convert": {
+              "name": "toAction",
+              "params": {
+                "type": "visit"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "syncOrder": [["customers"], ["orders", "visits"]],
+  "sync": {
+    "batchSize": 1000,
+    "intervalMs": 30000,
+    "safetyMarginMs": 10000,
+    "overlapMs": 300000,
+    "maxReplicationWaitMs": 30000
+  }
+}
