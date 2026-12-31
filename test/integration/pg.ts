@@ -13,8 +13,39 @@ export async function startPostgres(): Promise<StartedPostgreSqlContainer> {
     .start();
 }
 
-export async function connect(uri: string): Promise<Client> {
-  const client = new Client({ connectionString: uri });
+/** application_name lets a test find this connection in pg_stat_activity. */
+export async function connect(uri: string, applicationName?: string): Promise<Client> {
+  const client = new Client({ connectionString: uri, application_name: applicationName });
+  client.on('error', () => undefined);
   await client.connect();
   return client;
+}
+
+/** Waits until a backend with this application_name waits for a lock; returns its pid. */
+export async function waitForLockWait(admin: Client, applicationName: string): Promise<number> {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const { rows } = await admin.query<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity
+        WHERE application_name = $1 AND wait_event_type = 'Lock' AND state = 'active'`,
+      [applicationName],
+    );
+    if (rows[0] !== undefined) return rows[0].pid;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`no backend of ${applicationName} waited for a lock within 30 s`);
+}
+
+/** Waits until no backend with this application_name is left. */
+export async function waitForNoBackend(admin: Client, applicationName: string): Promise<void> {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const { rows } = await admin.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM pg_stat_activity WHERE application_name = $1',
+      [applicationName],
+    );
+    if (rows[0]?.n === 0) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`a backend of ${applicationName} is still there after 30 s`);
 }

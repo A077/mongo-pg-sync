@@ -70,6 +70,10 @@ Changes from the first draft: a `sync` block with timing settings, and
 }
 ```
 
+Connection strings are read only from the variables named by `uriEnv`. The
+MongoDB string must name the database (`mongodb://host:27017/app`); without one
+the tool refuses to start instead of using the driver's default `test`.
+
 A converter is a module `converters/<name>` that exports `columns(params)` and
 `convert(doc, params)`. Declaring columns lets startup validation find a missing
 column before any data is read. One document produces exactly one row.
@@ -79,7 +83,8 @@ Startup validation reports all problems at once, in two steps:
 1. Without a connection: JSON shape, unknown source, source missing from or
    repeated in `syncOrder`, missing converter, key column not produced by a mapping.
 2. With PostgreSQL: missing table or column, no unique constraint on `key`,
-   missing bookkeeping columns.
+   missing bookkeeping columns, a written column that is generated or
+   `GENERATED ALWAYS AS IDENTITY` (PostgreSQL refuses a value for it).
 
 ## Target tables
 
@@ -91,7 +96,10 @@ one needs two bookkeeping columns:
   source in a many-to-one table.
 
 The tool creates its own schema, `mongo_pg_sync`, with `checkpoints` and
-`failed_documents`.
+`failed_documents`, at the start of `run`. Creation is idempotent and safe
+when two runs start together: `IF NOT EXISTS` alone is not (the second session
+fails on a catalog unique index), so a duplicate-object error is retried.
+Both tables name the target table as written in the config.
 
 ## Correctness
 
@@ -103,12 +111,43 @@ of different types, which a MongoDB range filter silently excludes.
 Cost: after a crash, a large group with one timestamp is read again.
 Each source needs an index on `{ cursor: 1, _id: 1 }`.
 
+**Row building.** For a `map` entry, each column reads a dotted path (`a.b.c`;
+a numeric step indexes an array). A missing field gives NULL. A NULL key column
+makes the document fail: a NULL never conflicts, so every run would insert
+another row. Values follow these rules, at any depth:
+
+| BSON value | Non-JSON column | Inside JSON (json / jsonb column) |
+|---|---|---|
+| ObjectId | 24-character hex text | hex string |
+| Date | timestamptz with milliseconds | ISO 8601 string |
+| Int64, Decimal128 | exact digits (bigint, numeric) | JSON number with all digits; NaN and Infinity as strings |
+| Int32, Double, Boolean, String | as text, read by the column type | JSON number, boolean, string; NaN and Infinity as strings |
+| String stored with invalid UTF-8 | U+FFFD in place of the bad bytes (the driver reads without UTF-8 validation) | the same, as a JSON string |
+| Binary subtype 4 (UUID) | uuid text | UUID string |
+| Other binary | bytea | base64 string |
+| Object or array | JSON text | JSON |
+| Array, in an array column (`text[]`, `int[]`, `bytea[]`, ...) | a PostgreSQL array; each element by the rules of this column, nested arrays as further dimensions | - |
+| Anything else (Timestamp, regular expression, ...) | canonical Extended JSON | canonical Extended JSON |
+
+A value that is not an array, in an array column, is passed as text and read
+as an array literal. The batch goes to PostgreSQL as one json parameter
+expanded by `json_to_record`, which declares only the written columns with
+their types: each value is parsed by the column type's input function, so
+numbers never pass through a JavaScript double, there is no limit of 65535
+parameters per statement, and columns that are not written keep their
+defaults (`json_populate_record` would run every other column's input with
+NULL, which a `NOT NULL` domain refuses).
+
 **Upsert.** `INSERT ... ON CONFLICT (key) DO UPDATE` applies only if the incoming
-version is newer, or equal with different values. Older versions are ignored,
-and re-reading the overlap does not rewrite unchanged rows.
+version is newer, or equal with different values (compared by their text form,
+so json columns work). Older versions are ignored, and re-reading the overlap
+does not rewrite unchanged rows. When one batch holds several documents with
+the same key, the one with the higher cursor wins, then the later one in scan
+order.
 
 **Checkpoint.** One per (source, table), holding the cursor value of the last
-document committed. It is saved in the batch transaction and never moves back.
+document committed. It is saved in the batch transaction and never moves back
+(`GREATEST` with the stored value, also against an older or concurrent run).
 
 ### Replication lag and late writes
 
@@ -140,24 +179,46 @@ And a write later than margin + overlap is found only by a full re-read
 
 ### Failed documents
 
-If conversion throws, or PostgreSQL rejects the row's data (wrong type, null,
-constraint), the document is written to `failed_documents` with source, table,
-`_id`, cursor and error, in the same transaction as its batch. The rest of the
-batch is saved and the checkpoint moves on. Document contents are not stored.
-Connection and other infrastructure errors are not document failures: they roll
-the batch back.
+If conversion throws, or PostgreSQL rejects the row's data (SQLSTATE class 22,
+data exception, class 23, integrity constraint violation, or 54000, as for a
+value over the index row size), the document is written
+to `failed_documents` with source, table, `_id` as canonical Extended JSON,
+cursor and error, in the same transaction as its batch. The rest of the batch
+is saved and the checkpoint moves on. A rejected statement is split in halves
+under savepoints until each bad row stands alone: one bad row in 1000 costs at
+most 21 upsert statements (one, then two per halving). Deferrable constraints
+are switched to immediate inside the batch transaction, so a deferred foreign
+key fails on its row, not at COMMIT. Connection and other infrastructure
+errors are not document failures: they roll the batch back and end the run with
+an error.
 
-A failure is removed when the document later succeeds. `run --retry-failed`
-re-reads recorded documents by `_id`, for use after fixing a converter. A run
-with unresolved failures exits with a non-zero code.
+A cursor date before 4714-11-24 BC, the earliest `timestamptz`, cannot be a row
+version or a checkpoint. Such a document is recorded with cursor `-infinity`
+and an error that names the cursor field, not the date; it never moves the
+checkpoint, and a batch of only such documents writes no checkpoint while the
+scan goes on.
 
-Documents whose cursor field is missing or not a date never match a range
-filter. `reconcile` counts and reports them.
+Document contents are not stored on purpose. The error is the SQLSTATE and
+PostgreSQL's message, without its detail ("Failing row contains ...", "Key
+(...)=(...)") and context. Some messages quote the rejected value themselves
+(`invalid input syntax for type integer: "abc"`); those are stored as they are.
+
+A failure is removed when the same or a newer version of the document later
+succeeds. `run --retry-failed` re-reads recorded documents by `_id`, for use
+after fixing a converter. A run with unresolved failures exits with a non-zero
+code.
+
+Documents whose cursor field is missing, not a date, or an array never match
+the scan's filter. A nested cursor path that crosses an array (`meta.updatedAt`
+with `meta` an array of objects) does match it, but gives no single date: such
+a document is counted as skipped. Neither kind is copied or recorded;
+`reconcile` counts and reports them.
 
 ### Shutdown
 
 On SIGTERM or SIGINT: stop reading, finish the batch being committed, close
-connections, exit. A hard kill rolls back the open transaction.
+connections, exit with code 0. A second signal, or a hard kill, ends the process
+at once; PostgreSQL rolls back the open transaction.
 
 ## CLI
 
@@ -193,7 +254,7 @@ Checked on 2026-12-31.
 | Node.js | 26 LTS | CI also runs 24 LTS |
 | TypeScript | 6.0.3 | 7.1.2 is out, but typescript-eslint and ts-jest do not accept 7 yet |
 | mongodb driver | 8.0.0 | Released 2026-12-21 |
-| MongoDB | 9.0 | Compatibility with driver 8.0.0 to be confirmed by the tests; fallback 8.0 |
+| MongoDB | 9.0 | Works with driver 8.0.0 (integration tests). The client passes Node's `os` module as `runtimeAdapters.os`: without it the driver loads `os` with a dynamic `import()`, and where that fails (Jest) its handshake has empty metadata, which 9.0 refuses |
 | PostgreSQL | 18 | 19.0 is six weeks old |
 | pg / zod / jest | 8.23 / 4.6 / 30.5 | |
 
