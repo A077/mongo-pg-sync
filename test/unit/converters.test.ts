@@ -76,4 +76,13 @@ describe('converter loading', () => {
         'converter "columnsNotArray": columns() must return a non-empty array of column names, got "id"',
     });
   });
+
+  it('keeps its own copy of the columns, so the converter cannot change them later', () => {
+    const returned = ['id', 'name'];
+    const converter = { columns: () => returned, convert: () => ({}) };
+    const result = converterColumns('changing', converter, {});
+    returned.push('extra');
+    returned[0] = 'other';
+    expect(result).toEqual({ ok: true, columns: ['id', 'name'] });
+  });
 });

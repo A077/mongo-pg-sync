@@ -1,5 +1,5 @@
 import type { Config } from './config';
-import { converterColumns, loadConverter } from './converters';
+import { converterColumns, loadConverter, type ConvertSpec } from './converters';
 import { formatPath, quoteList, type Problem } from './problem';
 
 export const RESERVED_PREFIX = '_sync_';
@@ -12,6 +12,11 @@ export interface ResolvedEntry {
   columnPath: (column: string) => string;
   /** How the entry is named in messages, e.g. `from[1] (source "visits")`. */
   label: string;
+  /**
+   * For a "convert" entry whose converter loaded and whose columns() succeeded:
+   * what run calls, with exactly the columns checked here.
+   */
+  convert?: ConvertSpec;
 }
 
 export interface ResolvedTable {
@@ -70,6 +75,7 @@ export function validateOffline(config: Config, convertersDir: string): OfflineR
       }
 
       let columns: string[] | null = null;
+      let ready: ConvertSpec | undefined;
       let columnPath: (column: string) => string;
       if (entry.map !== undefined) {
         columns = Object.keys(entry.map);
@@ -96,6 +102,12 @@ export function validateOffline(config: Config, convertersDir: string): OfflineR
             report([...entryPath, 'convert', 'params'], result.message);
           } else {
             columns = result.columns;
+            ready = {
+              name: convert.name,
+              converter: loaded.converter,
+              params: convert.params,
+              columns,
+            };
             for (const column of columns) {
               if (column.startsWith(RESERVED_PREFIX)) {
                 report(
@@ -119,7 +131,7 @@ export function validateOffline(config: Config, convertersDir: string): OfflineR
         }
       }
 
-      entries.push({ columns, columnPath, label });
+      entries.push({ columns, columnPath, label, convert: ready });
     });
 
     tables.push({ name: tableName, key: table.key, entries });

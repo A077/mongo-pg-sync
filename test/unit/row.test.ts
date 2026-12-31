@@ -172,3 +172,111 @@ describe('buildRowJson', () => {
     });
   });
 });
+
+describe('buildRowJson for a converter result (columns without a path)', () => {
+  const version = new Date('2024-01-01T00:00:00.000Z');
+  const spec = (kind: 'text' | 'json' | 'array', key: string[] = ['id']) => ({
+    source: 's',
+    key,
+    columns: [
+      { name: 'id', kind: 'text' as const, type: 'text' },
+      { name: 'v', kind, type: 'x' },
+    ],
+  });
+  const valueOf = (json: string) => (JSON.parse(json) as Record<string, unknown>).v;
+
+  it('reads columns by name, even a name with a dot; a missing column is NULL', () => {
+    const dotted = {
+      source: 's',
+      key: ['id'],
+      columns: [
+        { name: 'id', kind: 'text' as const, type: 'text' },
+        { name: 'a.b', kind: 'text' as const, type: 'text' },
+        { name: 'gone', kind: 'text' as const, type: 'text' },
+      ],
+    };
+    expect(JSON.parse(buildRowJson({ id: 'x', 'a.b': 1 }, dotted, version))).toMatchObject({
+      id: 'x',
+      'a.b': '1',
+      gone: null,
+    });
+  });
+
+  it.each<[string, unknown, 'text' | 'json' | 'array', unknown]>([
+    ['Buffer in bytea', Buffer.from([0, 1, 254, 255]), 'text', '\\x0001feff'],
+    [
+      'Uint8Array view in bytea, only its own bytes',
+      new Uint8Array([9, 0, 1, 254, 255, 9]).subarray(1, 5),
+      'text',
+      '\\x0001feff',
+    ],
+    ['Buffer inside json', { b: Buffer.from([0, 1, 254, 255]) }, 'json', { b: 'AAH+/w==' }],
+    ['Buffers in a bytea[] column', [Buffer.from('hi')], 'array', ['\\x6869']],
+    [
+      'BSON Binary keeps its rules',
+      new UUID('0e6f1c1e-6a4d-4c43-9d0e-3f1f3b7b9a10'),
+      'text',
+      '0e6f1c1e-6a4d-4c43-9d0e-3f1f3b7b9a10',
+    ],
+  ])('%s', (_label, value, kind, expected) => {
+    expect(valueOf(buildRowJson({ id: 'x', v: value }, spec(kind), version))).toEqual(expected);
+  });
+
+  it.each<[string, unknown, 'text' | 'json' | 'array', string]>([
+    ['a function', () => 1, 'text', 'function'],
+    ['a symbol', Symbol('s'), 'text', 'symbol'],
+    ['a function inside json', { a: [{ f: () => 1 }] }, 'json', 'function'],
+    ['a function inside an object in a text column', { f: () => 1 }, 'text', 'function'],
+    ['a symbol in an array column', [Symbol('s')], 'array', 'symbol'],
+  ])('refuses %s, naming the column', (_label, value, kind, what) => {
+    expect(() => buildRowJson({ id: 'x', v: value }, spec(kind), version)).toThrow(
+      new RowError(`column "v" holds a ${what}, which cannot be stored`),
+    );
+  });
+
+  it('refuses a NULL or missing key column', () => {
+    for (const result of [{ id: null }, {}]) {
+      expect(() => buildRowJson(result, spec('text'), version)).toThrow(
+        new RowError('key column "id" is NULL: convert() returned null or no value for it'),
+      );
+    }
+  });
+});
+
+describe('numbers of BSON classes in JSON', () => {
+  it.each([
+    ['1E+3', '1E+3'],
+    ['-0', '-0'],
+    ['1.23E-7', '1.23E-7'],
+    ['0E-6176', '0E-6176'],
+    ['-1.000', '-1.000'],
+    ['12345678901234567890123456789012', '12345678901234567890123456789012'],
+    ['9.999999999999999999999999999999999E+6144', '9.999999999999999999999999999999999E+6144'],
+  ])('Decimal128 %s keeps its digits as a JSON number', (input, text) => {
+    const json = jsonText({ d: Decimal128.fromString(input) });
+    expect(json).toBe(`{"d":${text}}`);
+    expect(() => JSON.parse(json) as unknown).not.toThrow();
+  });
+
+  it.each(['NaN', 'Infinity', '-Infinity'])('Decimal128 %s is a JSON string', (input) => {
+    expect(jsonText(Decimal128.fromString(input))).toBe(JSON.stringify(input));
+  });
+
+  it('the text of an object posing as a BSON number is taken once', () => {
+    for (const type of ['Decimal128', 'Long']) {
+      let calls = 0;
+      // A number the first time it is turned into a string, more JSON after that.
+      const text = { toString: () => (calls++ === 0 ? '1' : '1,"admin":true') };
+      const posing = { _bsontype: type, toString: () => text };
+      expect(JSON.parse(jsonText({ n: posing }))).toEqual({ n: 1 });
+    }
+  });
+
+  it('an object posing as a BSON number cannot add JSON members', () => {
+    for (const type of ['Decimal128', 'Long']) {
+      const posing = { _bsontype: type, toString: () => '1,"admin":true' };
+      const json = jsonText({ n: posing });
+      expect(JSON.parse(json)).toEqual({ n: '1,"admin":true' });
+    }
+  });
+});

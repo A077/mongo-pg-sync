@@ -8,6 +8,14 @@ export interface Converter {
   convert(doc: unknown, params: Record<string, unknown>): unknown;
 }
 
+/** A "convert" entry ready to run: the module, its params, and the columns validation checked. */
+export interface ConvertSpec {
+  name: string;
+  converter: Converter;
+  params: Record<string, unknown>;
+  columns: readonly string[];
+}
+
 export type ConverterResult =
   { ok: true; converter: Converter; file: string } | { ok: false; message: string };
 
@@ -77,7 +85,9 @@ export function converterColumns(
 ): ColumnsResult {
   let columns: unknown;
   try {
-    columns = converter.columns(params);
+    // A copy: the converter keeps the array it returned and could change it later.
+    const returned = converter.columns(params);
+    columns = Array.isArray(returned) ? [...(returned as unknown[])] : returned;
   } catch (err) {
     return {
       ok: false,
