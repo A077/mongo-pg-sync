@@ -57,6 +57,41 @@ describe('config schema', () => {
     });
   });
 
+  it('refuses a time setting above 2147483647 ms, the longest Node timer, and accepts that value', () => {
+    const data = exampleConfig();
+    const over = 2147483648;
+    data.sync = {
+      intervalMs: over,
+      safetyMarginMs: over,
+      overlapMs: over,
+      maxReplicationWaitMs: over,
+    };
+    data.mongo.sources.orders = {
+      collection: 'orders',
+      cursor: 'updatedAt',
+      overlapMs: over,
+      safetyMarginMs: over,
+    };
+    expect(messagesOf(parseConfig(data))).toEqual([
+      'mongo.sources.orders.overlapMs: must be at most 2147483647',
+      'mongo.sources.orders.safetyMarginMs: must be at most 2147483647',
+      'sync.intervalMs: must be at most 2147483647',
+      'sync.safetyMarginMs: must be at most 2147483647',
+      'sync.overlapMs: must be at most 2147483647',
+      'sync.maxReplicationWaitMs: must be at most 2147483647',
+    ]);
+
+    const max = 2147483647;
+    data.sync = { intervalMs: max, safetyMarginMs: max, overlapMs: max, maxReplicationWaitMs: max };
+    data.mongo.sources.orders = {
+      collection: 'orders',
+      cursor: 'updatedAt',
+      overlapMs: max,
+      safetyMarginMs: max,
+    };
+    expect(parseConfig(data).ok).toBe(true);
+  });
+
   it('reports an unknown key with its path and the allowed keys', () => {
     const data = exampleConfig();
     data.sync = { overlapMS: 1000 };

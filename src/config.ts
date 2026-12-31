@@ -3,7 +3,14 @@ import { z } from 'zod';
 import { formatPath, quoteList, type Problem } from './problem';
 
 const nonEmpty = z.string().min(1, { error: 'must not be empty' });
-const millis = z.int().min(0);
+/**
+ * The longest delay a Node timer accepts (a longer one fires at once). Also
+ * keeps a margin from giving an invalid date, which would make $lte match
+ * nothing without an error.
+ */
+const MAX_MS = 2147483647;
+const millis = z.int().min(0).max(MAX_MS);
+const positiveMillis = z.int().min(1).max(MAX_MS);
 const positive = z.int().min(1);
 
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, {
@@ -65,10 +72,10 @@ const tableSchema = z.strictObject({
 
 const syncSchema = z.strictObject({
   batchSize: positive.default(1000),
-  intervalMs: positive.default(30000),
+  intervalMs: positiveMillis.default(30000),
   safetyMarginMs: millis.default(10000),
   overlapMs: millis.default(300000),
-  maxReplicationWaitMs: positive.default(30000),
+  maxReplicationWaitMs: positiveMillis.default(30000),
 });
 
 export const configSchema = z.strictObject({
@@ -144,6 +151,9 @@ function issueMessage(issue: z.core.$ZodRawIssue): string | undefined {
   }
   if (issue.code === 'too_small' && issue.origin === 'number') {
     return `must be ${issue.inclusive === false ? 'greater than' : 'at least'} ${String(issue.minimum)}`;
+  }
+  if (issue.code === 'too_big' && issue.origin === 'number') {
+    return `must be ${issue.inclusive === false ? 'less than' : 'at most'} ${String(issue.maximum)}`;
   }
   return undefined;
 }
