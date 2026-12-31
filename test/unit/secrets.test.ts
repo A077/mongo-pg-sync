@@ -43,3 +43,76 @@ describe('connection string secrets', () => {
     );
   });
 });
+
+describe('redact', () => {
+  it('a PostgreSQL password that is a prefix of the MongoDB password leaves no rest behind', () => {
+    // In the order the CLI collects them: PostgreSQL first, then MongoDB.
+    const secrets = [
+      ...connectionSecrets('postgres://sync:admin@pg:5432/reporting'),
+      ...connectionSecrets('mongodb://app:admin2024@mongo:27017/app'),
+    ];
+    expect(redact('cannot reach mongodb://app:admin2024@other:27017/app', secrets)).toBe(
+      'cannot reach mongodb://app:***@other:27017/app',
+    );
+  });
+
+  it('matches in any letter case: PostgreSQL folds an unquoted name to lower case', () => {
+    const uri = 'postgres://U:SecretPW@h/db';
+    expect(
+      redact('relation "postgres://u:secretpw@h/db" does not exist', connectionSecrets(uri)),
+    ).toBe('relation "***" does not exist');
+    expect(redact('tried SECRETPW and secretPw', connectionSecrets(uri))).toBe('tried *** and ***');
+  });
+
+  it('treats a secret and the replacement as literal text', () => {
+    const password = 'a.b*c(d)[e]$^|+?{2}\\$&';
+    expect(redact(`x ${password} y`, [password])).toBe('x *** y');
+    expect(redact(`x ${password.toUpperCase()} y`, [password])).toBe('x *** y');
+    // "." and "*" match only themselves.
+    expect(redact('aXbbbc(d)[e]$^|+?{2}\\$&', [password])).toBe('aXbbbc(d)[e]$^|+?{2}\\$&');
+    expect(redact('cost: $1 and $&', ['secret'])).toBe('cost: $1 and $&');
+  });
+
+  it('ignores an empty secret', () => {
+    expect(redact('text', ['', 'x'])).toBe('te***t');
+  });
+});
+
+describe('errorText of values that resist being turned into text', () => {
+  it.each<[string, () => unknown, string]>([
+    ['null', () => null, 'null'],
+    ['a string', () => 'plain', 'plain'],
+    [
+      'an object without toString',
+      (): unknown => Object.create(null) as unknown,
+      'a value that cannot be turned into text',
+    ],
+    [
+      'an object whose message getter throws',
+      () => ({
+        get message(): string {
+          throw new Error('no');
+        },
+      }),
+      'a value that cannot be turned into text',
+    ],
+    [
+      'a proxy that throws on every operation',
+      () =>
+        new Proxy(
+          {},
+          {
+            has() {
+              throw new Error('no');
+            },
+            get(): never {
+              throw new Error('no');
+            },
+          },
+        ),
+      'a value that cannot be turned into text',
+    ],
+  ])('%s', (_label, make, expected) => {
+    expect(errorText(make())).toBe(expected);
+  });
+});

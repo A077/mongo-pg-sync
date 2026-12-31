@@ -22,8 +22,7 @@ export function connectionSecrets(uri: string): string[] {
     if (match[1] !== undefined) candidates.push(match[1]);
   }
   const withDecoded = candidates.flatMap((value) => [value, safeDecode(value)]);
-  // Longest first, so a password inside the full string does not leave the rest behind.
-  return [...new Set(withDecoded)].filter((s) => s !== '').sort((a, b) => b.length - a.length);
+  return [...new Set(withDecoded)].filter((s) => s !== '');
 }
 
 /**
@@ -42,14 +41,39 @@ export function isAmbiguousUri(uri: string): boolean {
   return delimiter !== -1 && rest.includes('@', delimiter);
 }
 
+/**
+ * Replaces each secret with "***", in any letter case: PostgreSQL folds an
+ * unquoted name to lower case before it quotes the name in a message (42P01).
+ * Longest first, across every list given, so a secret inside another one (a
+ * password inside its connection string, one password the start of the
+ * other) does not leave the rest of the longer one behind.
+ */
 export function redact(text: string, secrets: readonly string[]): string {
-  let out = text;
-  for (const secret of secrets) out = out.split(secret).join('***');
-  return out;
+  const longestFirst = secrets.filter((s) => s !== '').sort((a, b) => b.length - a.length);
+  if (longestFirst.length === 0) return text;
+  // Secrets are literal text; a function as replacement keeps "$&" in it literal too.
+  const pattern = new RegExp(longestFirst.map(escapeRegExp).join('|'), 'gi');
+  return text.replace(pattern, () => '***');
 }
 
-/** The useful part of any thrown value, without a stack. */
+function escapeRegExp(text: string): string {
+  return text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+}
+
+/**
+ * The useful part of any thrown value, without a stack. Never throws: a
+ * converter can throw anything, also an object that String() refuses
+ * (Object.create(null)) or one whose properties throw when read.
+ */
 export function errorText(err: unknown): string {
+  try {
+    return describeThrown(err);
+  } catch {
+    return 'a value that cannot be turned into text';
+  }
+}
+
+function describeThrown(err: unknown): string {
   // Checked by shape, not instanceof: errors from another realm (Node core
   // errors seen inside a Jest sandbox) fail instanceof Error.
   if (typeof err !== 'object' || err === null || !('message' in err)) return String(err);
@@ -63,7 +87,7 @@ export function errorText(err: unknown): string {
   // Node reports a refused localhost connection as an AggregateError with an
   // empty message (one attempt per address family).
   if (Array.isArray(errors)) {
-    const inner = errors.map(errorText).filter((m) => m !== '');
+    const inner = errors.map(describeThrown).filter((m) => m !== '');
     if (inner.length > 0) return [...new Set(inner)].join('; ');
   }
   if (typeof code === 'string') return code;
