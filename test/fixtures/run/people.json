@@ -26,5 +26,6 @@
       }
     }
   },
-  "syncOrder": [["teams"], ["people"]]
+  "syncOrder": [["teams"], ["people"]],
+  "sync": { "overlapMs": 0 }
 }

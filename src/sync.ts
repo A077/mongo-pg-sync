@@ -1,8 +1,18 @@
 import { types } from 'node:util';
-import { BSON, type Db, type Document, type ReadPreferenceMode } from 'mongodb';
+import {
+  BSON,
+  MongoServerError,
+  type ClientSession,
+  type Collection,
+  type Db,
+  type Document,
+  type FindCursor,
+  type ReadPreferenceMode,
+} from 'mongodb';
 import type { Client } from 'pg';
 import type { Config } from './config';
 import type { ConvertSpec } from './converters';
+import { upperBound, type CycleBounds } from './mongo';
 import { quoteIdent, tableIdent } from './postgres';
 import { quoteList } from './problem';
 import {
@@ -24,6 +34,9 @@ export type Pair = {
   cursor: string;
   table: string;
   key: string[];
+  /** The source's own settings; when unset, the global ones apply. */
+  safetyMarginMs?: number | undefined;
+  overlapMs?: number | undefined;
 } & (
   { map: Record<string, string>; convert?: undefined } | { map?: undefined; convert: ConvertSpec }
 );
@@ -43,6 +56,12 @@ export interface SyncOptions {
   readPreference: ReadPreferenceMode;
   /** Cut from every error stored in failed_documents (connectionSecrets of both connection strings). */
   secrets: readonly string[];
+  /** One value for every pair of the run. */
+  bounds: CycleBounds;
+  /** Global settings; a source's own safetyMarginMs and overlapMs replace them. */
+  safetyMarginMs: number;
+  overlapMs: number;
+  maxReplicationWaitMs: number;
 }
 
 const JSON_OIDS = new Set([114, 3802]);
@@ -58,11 +77,22 @@ const EARLIEST_TIMESTAMPTZ = Date.UTC(-4713, 10, 24);
 export function pairsInOrder(config: Config, tables: readonly ResolvedTable[]): Pair[][] {
   return config.syncOrder.map((group) =>
     group.flatMap((source) => {
-      const { collection, cursor } = config.mongo.sources[source] ?? { collection: '', cursor: '' };
+      const { collection, cursor, safetyMarginMs, overlapMs } = config.mongo.sources[source] ?? {
+        collection: '',
+        cursor: '',
+      };
       return Object.entries(config.postgres.tables).flatMap(([table, spec]) =>
         spec.from.flatMap((entry, index): Pair[] => {
           if (entry.source !== source) return [];
-          const base = { source, collection, cursor, table, key: spec.key };
+          const base = {
+            source,
+            collection,
+            cursor,
+            table,
+            key: spec.key,
+            safetyMarginMs,
+            overlapMs,
+          };
           if (entry.map !== undefined) return [{ ...base, map: entry.map }];
           const convert = tables.find((t) => t.name === table)?.entries[index]?.convert;
           if (convert === undefined) {
@@ -139,7 +169,8 @@ export async function unresolvedFailures(
 /**
  * Copies the documents of one pair from the saved checkpoint on. Each batch is
  * one PostgreSQL transaction: rows, failed documents and checkpoint commit
- * together or not at all. An aborted signal stops before the next batch.
+ * together or not at all. An aborted signal stops before the next batch, or
+ * ends the wait for the first reply; either way the totals so far are returned.
  */
 export async function syncPair(
   pg: Client,
@@ -157,28 +188,68 @@ export async function syncPair(
   const upsert = upsertSql(pair, spec);
   const from = await readCheckpoint(pg, pair);
 
-  // $gte, never $gt: documents with the checkpoint's own timestamp may not all
-  // have been read. No condition on _id: a range on _id matches one BSON type only.
-  const range: Document = { $type: 'date', $not: { $type: 'array' } };
-  if (from !== undefined) range.$gte = from;
-  const cursor = db.collection(pair.collection).find(
-    { [pair.cursor]: range },
-    {
-      sort: { [pair.cursor]: 1, _id: 1 },
-      readConcern: { level: 'majority' },
-      readPreference: options.readPreference,
-      batchSize: options.batchSize,
-      useBigInt64: true,
-      // A stored string with invalid UTF-8 would otherwise throw at the same
-      // document on every run; without validation the bad bytes become U+FFFD.
-      enableUtf8Validation: false,
-    },
-  );
+  // Never above U, so the checkpoint never passes it. $gte, never $gt:
+  // documents with the checkpoint's own timestamp may not all have been read.
+  // No condition on _id: a range on _id matches one BSON type only.
+  const range: Document = {
+    $type: 'date',
+    $not: { $type: 'array' },
+    $lte: upperBound(options.bounds, options.safetyMarginMs, pair.safetyMarginMs),
+  };
+  if (from !== undefined) {
+    range.$gte = new Date(from.getTime() - (pair.overlapMs ?? options.overlapMs));
+  }
+  if (aborted()) return total;
+  // Both from the same hello reply. Without the cluster time, a member that
+  // does not know a time as late as T refuses the read at once (code 72).
+  const session = db.client.startSession({ causalConsistency: true });
+  session.advanceClusterTime(options.bounds.clusterTime);
+  session.advanceOperationTime(options.bounds.operationTime);
+  const collection = db.collection(pair.collection);
+  let cursor: FindCursor<Document> | undefined;
   try {
+    const caughtUp = await waitForMember(collection, session, options, signal);
+    if (caughtUp === STOPPED) return total;
+    // The scan keeps T and its own limit on the first reply: it may go to
+    // another member than the small read did.
+    const wait = new AbortController();
+    cursor = collection.find(
+      { [pair.cursor]: range },
+      {
+        session,
+        sort: { [pair.cursor]: 1, _id: 1 },
+        readConcern: { level: 'majority' },
+        readPreference: options.readPreference,
+        batchSize: options.batchSize,
+        useBigInt64: true,
+        // A stored string with invalid UTF-8 would otherwise throw at the same
+        // document on every run; without validation the bad bytes become U+FFFD.
+        enableUtf8Validation: false,
+        // Aborted only before the first reply: the cursor keeps it for its whole
+        // life, and once aborted every later next() throws.
+        signal: wait.signal,
+      },
+    );
+    const scan = cursor;
+    const first = await firstReply(
+      scan,
+      wait,
+      signal,
+      options.maxReplicationWaitMs,
+      scanMessage(pair, options.maxReplicationWaitMs),
+    );
+    if (first === STOPPED) return total;
+    let pending: Document | null | undefined = first;
+    const next = async (): Promise<Document | null> => {
+      if (pending === undefined) return scan.next();
+      const doc = pending;
+      pending = undefined;
+      return doc;
+    };
     while (!aborted()) {
       const docs: Document[] = [];
       while (docs.length < options.batchSize) {
-        const doc = await cursor.next();
+        const doc = await next();
         if (doc === null) break;
         docs.push(doc);
       }
@@ -188,9 +259,129 @@ export async function syncPair(
       if (docs.length < options.batchSize) break;
     }
   } finally {
-    await cursor.close().catch(() => undefined);
+    // Before the session ends: with the session ended the driver skips
+    // killCursors, and the server cursor would stay open.
+    await cursor?.close().catch(() => undefined);
+    await session.endSession().catch(() => undefined);
   }
   return total;
+}
+
+const STOPPED = Symbol('stopped');
+
+/**
+ * Waits until a member of the read preference has reached T: one small read
+ * in the scan's session, ended by the server at maxReplicationWaitMs, so a
+ * wait that fails leaves neither an operation past the limit nor a cursor.
+ * Not the scan's filter or sort: without an index, they alone could use up
+ * the limit. A stop aborts the read on the client; it is still awaited (it
+ * settles at once), so the session never ends under a running read, and the
+ * stop wins over a timeout that arrives with it.
+ */
+async function waitForMember(
+  collection: Collection,
+  session: ClientSession,
+  options: SyncOptions,
+  stop: AbortSignal,
+): Promise<typeof STOPPED | undefined> {
+  // A function, so TypeScript does not narrow the value across the await.
+  const stopped = () => stop.aborted;
+  if (stopped()) return STOPPED;
+  const read = new AbortController();
+  const onStop = () => {
+    read.abort();
+  };
+  stop.addEventListener('abort', onStop);
+  try {
+    await collection.findOne(
+      {},
+      {
+        session,
+        projection: { _id: 1 },
+        readConcern: { level: 'majority' },
+        readPreference: options.readPreference,
+        maxTimeMS: options.maxReplicationWaitMs,
+        enableUtf8Validation: false,
+        signal: read.signal,
+      },
+    );
+  } catch (err) {
+    if (stopped()) return STOPPED;
+    // 50: MaxTimeMSExpired.
+    if (err instanceof MongoServerError && err.code === 50) {
+      throw new Error(waitMessage(options.maxReplicationWaitMs), { cause: err });
+    }
+    throw err;
+  } finally {
+    stop.removeEventListener('abort', onStop);
+  }
+  return stopped() ? STOPPED : undefined;
+}
+
+/**
+ * The first cursor.next() of the scan. maxReplicationWaitMs limits it on the
+ * client only, not the scan: maxTimeMS would count every getMore too. The
+ * timer and the stop listener abort `wait`, the find's signal; both are
+ * removed as soon as next() settles, with no await in between, so neither can
+ * abort the cursor later (and no timer keeps the process alive). When the
+ * limit and the stop signal both fire, the stop wins. The abort ends the find
+ * on the client only: on a member that is behind, it keeps waiting, and then
+ * leaves an idle cursor until the server's cursor timeout.
+ */
+async function firstReply(
+  cursor: FindCursor<Document>,
+  wait: AbortController,
+  stop: AbortSignal,
+  limitMs: number,
+  limitMessage: string,
+): Promise<Document | null | typeof STOPPED> {
+  // Functions, so TypeScript does not narrow the values across the await.
+  const stopped = () => stop.aborted;
+  const waitAborted = () => wait.signal.aborted;
+  if (stopped()) return STOPPED;
+  const limit = { reached: false };
+  const timer = setTimeout(() => {
+    limit.reached = true;
+    wait.abort();
+  }, limitMs);
+  const onStop = () => {
+    wait.abort();
+  };
+  stop.addEventListener('abort', onStop);
+  let first: Document | null;
+  try {
+    first = await cursor.next();
+  } catch (err) {
+    if (stopped()) return STOPPED;
+    if (limit.reached) throw new Error(limitMessage, { cause: err });
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    stop.removeEventListener('abort', onStop);
+  }
+  // Aborted while the reply was being delivered: the cursor is unusable.
+  if (waitAborted()) {
+    if (stopped()) return STOPPED;
+    throw new Error(limitMessage);
+  }
+  return first;
+}
+
+function waitMessage(limitMs: number): string {
+  return (
+    "the MongoDB member that serves the read is behind the primary: it did not reach the primary's " +
+    `operation time within sync.maxReplicationWaitMs (${String(limitMs)} ms); nothing was written ` +
+    'and the checkpoint stays'
+  );
+}
+
+function scanMessage(pair: Pair, limitMs: number): string {
+  return (
+    `${pair.collection}: no first batch within sync.maxReplicationWaitMs (${String(limitMs)} ms) ` +
+    "although a member had reached the primary's operation time: the scan went to another member " +
+    'that is behind, or its first batch is slow (the source needs an index on ' +
+    `{ ${pair.cursor}: 1, _id: 1 }); nothing was written and the checkpoint stays`
+  );
 }
 
 interface TableColumn {

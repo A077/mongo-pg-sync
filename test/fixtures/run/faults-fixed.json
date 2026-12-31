@@ -13,5 +13,6 @@
       }
     }
   },
-  "syncOrder": [["faulty"]]
+  "syncOrder": [["faulty"]],
+  "sync": { "overlapMs": 0 }
 }

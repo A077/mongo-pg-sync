@@ -12,11 +12,12 @@ field (for example `updatedAt`) has moved since the last one.
 ## Flow of one cycle
 
 ```
-primary:   hello -> wall clock now + operationTime T
+primary:   hello -> wall clock now + operationTime T + cluster time
            upper bound U = now - safetyMargin          (one U for the whole cycle)
 
 for each syncOrder group, in order
   for each source in the group, for each table it feeds, in parallel
+    secondary: findOne {} (_id only), not older than T, maxTimeMS = maxReplicationWait
     secondary: find { cursor: { $gte: checkpoint - overlap, $lte: U } }
                sort (cursor, _id), majority read, not older than T
     for each batch:
@@ -42,7 +43,11 @@ not depend on timing.
 
 Changes from the first draft: a `sync` block with timing settings, and
 `readPreference`. Everything in `sync` has a default; `overlapMs` and
-`safetyMarginMs` can also be set per source.
+`safetyMarginMs` can also be set per source, and replace the global value for
+that source. The time settings (`intervalMs`, `safetyMarginMs`, `overlapMs`,
+`maxReplicationWaitMs`) are at most 2147483647 ms: a longer Node timer fires at
+once, and a margin that gives an invalid date would make the scan match nothing
+without an error.
 
 ```json
 {
@@ -212,7 +217,7 @@ Three mechanisms, each for a different problem:
 
 | Mechanism | Protects against | Does not protect against |
 |---|---|---|
-| Causal read: the secondary must reach the primary's `operationTime` T before it answers | Replication lag of any length. A lagging secondary makes the scan wait, not return an incomplete result. After `maxReplicationWaitMs` the scan fails and the checkpoint stays. | Documents not written anywhere yet |
+| Causal read: the secondary must reach the primary's `operationTime` T before it answers | Replication lag of any length, with every `readPreference` (on the primary the read waits until T is majority-committed). A lagging secondary makes the read wait, not return an incomplete result. After `maxReplicationWaitMs` the pair fails and the checkpoint stays. | Documents not written anywhere yet |
 | Upper bound U = primary clock - `safetyMarginMs` | Reading the "hot" end of the range, where a write with an earlier timestamp may still be in flight. Also application clocks running ahead: such documents wait until U passes them. | Writes later than the margin |
 | Overlap: start at checkpoint - `overlapMs` | Writes that become visible late: application clocks running behind, slow requests, long transactions | Writes later than margin + overlap |
 
@@ -221,13 +226,47 @@ A document that becomes visible `d` after its own cursor value is picked up if
 default 60 s transaction limit. The host running the sync never supplies a time,
 so its clock does not matter.
 
+The bounds come from one `hello` on the primary before the first group: its
+`localTime`, `operationTime` and `$clusterTime` from the same reply serve every
+pair of every group, also a group that starts minutes later. The reply must have a
+non-empty `setName`, `isWritablePrimary: true` and an `operationTime` (the
+driver's own test for a primary), and a `$clusterTime` that the driver's session
+accepts; a direct connection to a secondary, a
+standalone server or a mongos ends the run with exit code 1 before any pair
+starts, as does a set without a reachable primary.
+
+Each pair reads in a session with causal consistency, whose operation time is
+set to T and whose cluster time is the reply's `$clusterTime`, with read concern
+majority. Without the cluster time, a member that does not know a time as late
+as T yet refuses the read at once (code 72) instead of waiting for it.
+
+The read has two steps. First a small `findOne({})` on the collection, `_id`
+only, with `maxTimeMS` = `maxReplicationWaitMs`: it answers once a member of the
+read preference has reached T, and the server ends it at the limit, so a wait
+that fails leaves an operation for at most the limit and never a cursor. Only
+that timeout (code 50) becomes the error that the member is behind the primary.
+It does not use the scan's filter or sort, which without an index could use up
+the limit by themselves. A stop signal aborts it on the client; the pair then
+counts as stopped, not failed, and the read on the member ends at its limit.
+
+Then the scan's `find`, in the same session: it may go to another member, so it
+keeps T and the cluster time. `maxReplicationWaitMs` limits only the wait for
+its first reply; once the scan has started it may take any time. `maxTimeMS`
+cannot do this, because the server counts it over all getMores of the cursor.
+The limit is a client timer that aborts the find, and a stop signal aborts it
+the same way. Only such an aborted scan can leave something on the member past the limit: the
+find keeps waiting there while the member is behind, and once the member has
+caught up, an idle cursor that stays open until the server's cursor timeout.
+An error during the scan closes its cursor before the session ends.
+
 Why the bound alone is not enough: it is taken from the primary. If a secondary
 is further behind than the margin, documents below U are still missing there.
 Subtracting measured lag instead would be simpler, but lag can change between
 the measurement and the read, and the read may go to another node.
 
-Cost: every scan needs the primary for one small command, and re-reads the
-overlap window. With no primary, the sync pauses.
+Cost: every cycle needs the primary for one small command, and every scan
+re-reads the overlap window. With no primary, a cycle fails before any pair
+starts.
 
 Two limits remain. If two writers with different clocks update one document, the
 later write can carry the lower timestamp and lose the version comparison.

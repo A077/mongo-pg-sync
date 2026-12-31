@@ -300,11 +300,12 @@ describe('run command', () => {
     ];
     const second = await runCli(['run', '--config', CONVERT_CONFIG], env);
     expect(second.code).toBe(0);
-    // The documents at each checkpoint are read again and rewrite nothing.
+    // The example's overlapMs (5 min) covers every document: all are read
+    // again and rewrite nothing.
     expect(second.out.slice(3)).toEqual([
-      'customers -> customers: read 1, written 0, unchanged or older 1, failed 0',
-      'orders -> actions: read 1, written 0, unchanged or older 1, failed 0',
-      'visits -> actions: read 1, written 0, unchanged or older 1, failed 0',
+      'customers -> customers: read 2, written 0, unchanged or older 2, failed 0',
+      'orders -> actions: read 2, written 0, unchanged or older 2, failed 0',
+      'visits -> actions: read 2, written 0, unchanged or older 2, failed 0',
     ]);
     expect([
       await rows(xmin.replace('{t}', 'actions')),

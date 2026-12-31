@@ -11,5 +11,5 @@
     }
   },
   "syncOrder": [["crash"]],
-  "sync": { "batchSize": 2 }
+  "sync": { "batchSize": 2, "overlapMs": 0 }
 }

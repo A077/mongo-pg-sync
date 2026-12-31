@@ -1,11 +1,12 @@
 #!/usr/bin/env node
+import { setMaxListeners } from 'node:events';
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import type { Db } from 'mongodb';
 import type { Client } from 'pg';
 import { ConfigFileError, parseConfig, readConfigFile, type Config } from './config';
 import { convertersDir } from './converters';
-import { connectMongo } from './mongo';
+import { connectMongo, readCycleBounds } from './mongo';
 import { connectPostgres, validatePostgres, type ConnectResult } from './postgres';
 import type { Problem } from './problem';
 import { connectionSecrets, errorText, redact, wholeStringSecrets } from './secrets';
@@ -30,6 +31,8 @@ export interface Output {
 const EXIT_OK = 0;
 const EXIT_INVALID = 1;
 const EXIT_USAGE = 2;
+
+const STOPPED = 'Stopped by a signal; the remaining pairs did not run.';
 
 /**
  * Runs the CLI and returns the exit code: 0 success, 1 invalid config, unreachable
@@ -224,10 +227,24 @@ async function run(
       return EXIT_INVALID;
     }
     try {
+      // Once, before the first group: every pair of every group uses the same bounds.
+      const hello = await readCycleBounds(mongo.client, config.mongo.uriEnv, env, signal);
+      if (signal.aborted) {
+        output.out(STOPPED);
+        return EXIT_OK;
+      }
+      if (!hello.ok) {
+        output.out(`MongoDB: ${hello.message}`);
+        return EXIT_INVALID;
+      }
       const options: SyncOptions = {
         batchSize: config.sync.batchSize,
         readPreference: config.mongo.readPreference,
         secrets: secrets(),
+        bounds: hello.bounds,
+        safetyMarginMs: config.sync.safetyMarginMs,
+        overlapMs: config.sync.overlapMs,
+        maxReplicationWaitMs: config.sync.maxReplicationWaitMs,
       };
       const groups = pairsInOrder(config, tables);
       return await runGroups(
@@ -284,7 +301,7 @@ async function runGroups(
     if (failedPair || aborted()) break;
   }
   if (aborted() && !failedPair) {
-    output.out('Stopped by a signal; the remaining pairs did not run.');
+    output.out(STOPPED);
     return EXIT_OK;
   }
   if (failedPair) {
@@ -390,6 +407,9 @@ if (require.main === module) {
   // once: a second signal gets Node's default handling and ends the process at
   // once; PostgreSQL then rolls back the open transaction.
   const controller = new AbortController();
+  // Each pair of a running group listens to the signal while its scan waits
+  // for the first reply; a group may have more than the default 10 pairs.
+  setMaxListeners(0, controller.signal);
   const stop = () => {
     controller.abort();
   };

@@ -9,11 +9,19 @@ import {
   MongoClient,
   ObjectId,
   UUID,
+  type ClusterTime,
   type Db,
+  type Timestamp,
 } from 'mongodb';
 import type { Client } from 'pg';
 import { MONGO_CLIENT_OPTIONS } from '../../src/mongo';
-import { ensureControlTables, syncPair, unresolvedFailures, type Pair } from '../../src/sync';
+import {
+  ensureControlTables,
+  syncPair,
+  unresolvedFailures,
+  type Pair,
+  type SyncOptions,
+} from '../../src/sync';
 import { MONGO_DATABASE, insertRaw, mongoUriWithoutAuth, startMongo } from './mongo';
 import { connect, startPostgres, waitForLockWait } from './pg';
 
@@ -57,6 +65,30 @@ function never(): AbortSignal {
   return new AbortController().signal;
 }
 
+/**
+ * Bounds from the primary now. overlapMs 0: these tests count what a second
+ * run reads, and are about other things than the overlap.
+ */
+async function syncOptions(
+  batchSize: number,
+  readPreference: SyncOptions['readPreference'],
+): Promise<SyncOptions> {
+  const hello = await db.admin().command({ hello: 1 }, { readPreference: 'primary' });
+  return {
+    batchSize,
+    readPreference,
+    secrets: [],
+    bounds: {
+      localTime: hello.localTime as Date,
+      operationTime: hello.operationTime as Timestamp,
+      clusterTime: hello.$clusterTime as ClusterTime,
+    },
+    safetyMarginMs: 10000,
+    overlapMs: 0,
+    maxReplicationWaitMs: 30000,
+  };
+}
+
 async function sync(
   pair: Pair,
   options: { batchSize?: number; signal?: AbortSignal; client?: Client } = {},
@@ -68,7 +100,7 @@ async function sync(
       client,
       db,
       pair,
-      { batchSize: options.batchSize ?? 1000, readPreference: 'secondaryPreferred', secrets: [] },
+      await syncOptions(options.batchSize ?? 1000, 'secondaryPreferred'),
       options.signal ?? never(),
     );
   } finally {
@@ -710,13 +742,7 @@ describe('failed documents', () => {
     await locker.query("BEGIN; SELECT * FROM lost WHERE id = 'l2' FOR UPDATE");
     const client = await connect(pgUri, 'sync-lost');
     await ensureControlTables(client);
-    const running = syncPair(
-      client,
-      db,
-      pair,
-      { batchSize: 10, readPreference: 'primary', secrets: [] },
-      never(),
-    ).then(
+    const running = syncPair(client, db, pair, await syncOptions(10, 'primary'), never()).then(
       () => 'resolved',
       (err: unknown) => (err as { code?: string }).code,
     );
@@ -752,7 +778,7 @@ describe('abort', () => {
         client,
         db,
         pair,
-        { batchSize: 2, readPreference: 'primary', secrets: [] },
+        await syncOptions(2, 'primary'),
         controller.signal,
       );
       await waitForLockWait(admin, 'sync-abort');

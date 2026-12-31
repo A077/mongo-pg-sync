@@ -1,6 +1,8 @@
-import { connect as tcpConnect } from 'node:net';
+import { connect as tcpConnect, createServer, type AddressInfo, type Server } from 'node:net';
 import { MongoDBContainer, type StartedMongoDBContainer } from '@testcontainers/mongodb';
-import { BSON } from 'mongodb';
+import { BSON, MongoClient } from 'mongodb';
+import { GenericContainer, Wait, type StartedTestContainer } from 'testcontainers';
+import { MONGO_CLIENT_OPTIONS } from '../../src/mongo';
 
 export const MONGO_USER = 'app_user';
 export const MONGO_PASSWORD = 'Mongo-pw-4k2q';
@@ -71,4 +73,97 @@ export async function insertRaw(
   const result = BSON.deserialize(reply.subarray(21));
   if (result.ok !== 1 || result.n !== 1)
     throw new Error(`raw insert failed: ${JSON.stringify(result)}`);
+}
+
+export interface ReplicaSet {
+  container: StartedTestContainer;
+  /** The primary, the only readable secondary, a hidden secondary. */
+  members: [number, number, number];
+  /** A mongod without --replSet in the same container. */
+  standalonePort: number;
+  /** The replica set, database "app", without authentication. */
+  uri: string;
+}
+
+/** Ports that were free on the host a moment ago; all held open together, so they differ. */
+async function freePorts(count: number): Promise<number[]> {
+  const servers = await Promise.all(
+    Array.from(
+      { length: count },
+      () =>
+        new Promise<Server>((resolve) => {
+          const server = createServer().listen(0, '127.0.0.1', () => {
+            resolve(server);
+          });
+        }),
+    ),
+  );
+  const ports = servers.map((s) => (s.address() as AddressInfo).port);
+  await Promise.all(servers.map((s) => new Promise((resolve) => s.close(resolve))));
+  return ports;
+}
+
+/**
+ * A 3-member replica set the host can reach: one container, each mongod on a
+ * host port mapped to the same port number, so the member addresses
+ * (127.0.0.1:<port>) are valid inside the container and on the host. The
+ * second member is the only readable secondary; the third is hidden and keeps
+ * a majority while replication to the second is stopped (failpoint
+ * stopReplProducer, hence enableTestCommands). Chaining is off, so the hidden
+ * member always replicates from the primary. A standalone mongod runs beside them.
+ * The host ports are only known to be free when chosen: start no other
+ * container while this one starts.
+ */
+export async function startReplicaSet(): Promise<ReplicaSet> {
+  const [p0, p1, p2, standalonePort] = (await freePorts(4)) as [number, number, number, number];
+  const members: [number, number, number] = [p0, p1, p2];
+  const mongod = (port: number, replSet: boolean) =>
+    `mkdir -p /data/${String(port)} && mongod ${replSet ? '--replSet rs ' : ''}--port ${String(port)} ` +
+    `--bind_ip_all --dbpath /data/${String(port)} --wiredTigerCacheSizeGB 0.25 ` +
+    `--setParameter enableTestCommands=1 &`;
+  const script = [...members.map((p) => mongod(p, true)), mongod(standalonePort, false), 'wait'];
+  const container = await new GenericContainer('mongo:9.0')
+    .withEntrypoint(['bash', '-c'])
+    .withCommand([script.join(' ')])
+    .withExposedPorts(...[...members, standalonePort].map((p) => ({ container: p, host: p })))
+    .withWaitStrategy(Wait.forListeningPorts())
+    .start();
+  const direct = new MongoClient(
+    `mongodb://127.0.0.1:${String(p0)}/?directConnection=true`,
+    MONGO_CLIENT_OPTIONS,
+  );
+  try {
+    await direct.connect();
+    await direct.db('admin').command({
+      replSetInitiate: {
+        _id: 'rs',
+        members: members.map((p, i) => ({
+          _id: i,
+          host: `127.0.0.1:${String(p)}`,
+          priority: i === 0 ? 1 : 0,
+          hidden: i === 2,
+        })),
+        settings: { chainingAllowed: false },
+      },
+    });
+    const deadline = Date.now() + 60000;
+    for (;;) {
+      // Right after replSetInitiate the command can still fail (not yet initialized).
+      const status = await direct
+        .db('admin')
+        .command({ replSetGetStatus: 1 })
+        .catch(() => ({ members: [] }));
+      const states = (status.members as { stateStr: string }[]).map((m) => m.stateStr);
+      if (states.join() === 'PRIMARY,SECONDARY,SECONDARY') break;
+      if (Date.now() > deadline) throw new Error(`replica set not ready: ${states.join()}`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  } catch (err) {
+    await container.stop();
+    throw err;
+  } finally {
+    await direct.close();
+  }
+  const uri = `mongodb://127.0.0.1:${String(p0)},127.0.0.1:${String(p1)}/${MONGO_DATABASE}?replicaSet=rs`;
+  return { container, members, standalonePort, uri };
 }
