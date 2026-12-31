@@ -103,6 +103,18 @@ describe('connection string secrets', () => {
     });
   });
 
+  it('a string without "://" that holds an "@" fails without the server text', async () => {
+    // pg takes most of the string as the database name; the server would answer
+    // 'database "ync_user:2024/x@..." does not exist', password pieces included.
+    const uri =
+      `postgresql:${PG_USER}:2024/x@localhost/${PG_DATABASE}` +
+      `?host=${host}&port=${String(port)}&user=${PG_USER}&password=${PG_PASSWORD}`;
+    expect(await connectPostgres('PG_URI', { PG_URI: uri })).toEqual({
+      ok: false,
+      message: AMBIGUOUS_MESSAGE,
+    });
+  });
+
   it('an "@" after the path is not refused up front: a valid string still connects', async () => {
     const uri = `${uriWith(PG_PASSWORD)}?application_name=a@b`;
     const result = await connectPostgres('PG_URI', { PG_URI: uri });

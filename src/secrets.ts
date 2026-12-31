@@ -31,10 +31,12 @@ export function connectionSecrets(uri: string): string[] {
  * The driver splits userinfo from host at that first delimiter, so an
  * unencoded one of these characters in a password turns password pieces into
  * host, port or path (postgres://u:2024/Summer@h/db is read as host "u", port 2024).
+ * Without "://", any "@" counts: pg takes most of postgresql:u:2024/x@h/db as
+ * the database name, which the server then prints in "database ... does not exist".
  */
 export function isAmbiguousUri(uri: string): boolean {
   const scheme = uri.indexOf('://');
-  if (scheme === -1) return false;
+  if (scheme === -1) return uri.includes('@');
   const rest = uri.slice(scheme + 3);
   const delimiter = rest.search(/[/?#]/);
   return delimiter !== -1 && rest.includes('@', delimiter);

@@ -1,4 +1,17 @@
-import { connectionSecrets, errorText, redact } from '../../src/secrets';
+import { connectionSecrets, errorText, isAmbiguousUri, redact } from '../../src/secrets';
+
+describe('isAmbiguousUri', () => {
+  it.each([
+    ['"/" in the password', 'postgres://u:2024/x@localhost/db', true],
+    ['no "://" and an "@"', 'postgresql:user:2024/x@localhost/db', true],
+    ['no "://", no "@"', 'postgresql:localhost/db', false],
+    ['an "@" in the query only', 'postgres://u:pw@h/db?application_name=a@b', true],
+    ['a plain string', 'postgres://u:pw@h:5432/db', false],
+    ['mongodb, "/" in the password', 'mongodb://u:2024/x@h/app', true],
+  ])('%s', (_label, uri, expected) => {
+    expect(isAmbiguousUri(uri)).toBe(expected);
+  });
+});
 
 describe('connection string secrets', () => {
   it('redacts the whole string and the password, raw and decoded', () => {

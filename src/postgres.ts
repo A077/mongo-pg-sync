@@ -55,6 +55,10 @@ export async function connectPostgres(
   try {
     await client.connect();
   } catch (err) {
+    // pg leaves the socket open after some failures (an authentication error
+    // from the server), which would keep the process alive until the server
+    // times the connection out.
+    await client.end().catch(() => undefined);
     if (ambiguous) return { ok: false, message: ambiguousMessage };
     const target = `${client.host}:${String(client.port)}`;
     return {
@@ -66,6 +70,27 @@ export async function connectPostgres(
     };
   }
   return { ok: true, client };
+}
+
+/** "schema.table" or "table", as the config allows; each part is used exactly as written. */
+export function splitTableName(name: string): { schema: string | null; relname: string } {
+  const dot = name.indexOf('.');
+  return dot === -1
+    ? { schema: null, relname: name }
+    : { schema: name.slice(0, dot), relname: name.slice(dot + 1) };
+}
+
+export function quoteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+/**
+ * The table as an SQL name. It resolves like the quote_ident() form that
+ * validatePostgres looks up: an unqualified name goes through search_path.
+ */
+export function tableIdent(name: string): string {
+  const { schema, relname } = splitTableName(name);
+  return schema === null ? quoteIdent(relname) : `${quoteIdent(schema)}.${quoteIdent(relname)}`;
 }
 
 /** Type OIDs are fixed for built-in types. */
@@ -126,9 +151,7 @@ async function validateTable(client: Client, table: ResolvedTable): Promise<Prob
   const tablePath = formatPath(['postgres', 'tables', table.name]);
   const report = (path: string, message: string) => problems.push({ path, message });
 
-  const dot = table.name.indexOf('.');
-  const schema = dot === -1 ? null : table.name.slice(0, dot);
-  const relname = dot === -1 ? table.name : table.name.slice(dot + 1);
+  const { schema, relname } = splitTableName(table.name);
 
   // quote_ident keeps the names case-sensitive; an unqualified name goes
   // through search_path exactly as in any other statement.
@@ -170,10 +193,25 @@ async function validateTable(client: Client, table: ResolvedTable): Promise<Prob
 
   for (const entry of table.entries) {
     for (const column of entry.columns ?? []) {
-      if (!columns.has(column)) {
+      const found = columns.get(column);
+      if (found === undefined) {
         report(
           entry.columnPath(column),
           `${entry.label} writes column "${column}", which does not exist in table "${table.name}"`,
+        );
+        continue;
+      }
+      // Both refuse an explicit value in INSERT (428C9); BY DEFAULT identity accepts one.
+      const refused =
+        found.attgenerated !== ''
+          ? 'a generated column'
+          : found.attidentity === 'a'
+            ? 'an identity column GENERATED ALWAYS'
+            : undefined;
+      if (refused !== undefined) {
+        report(
+          entry.columnPath(column),
+          `${entry.label} writes column "${column}", ${refused}; PostgreSQL refuses a value for it`,
         );
       }
     }
