@@ -2,6 +2,7 @@
 import { setMaxListeners } from 'node:events';
 import { parseArgs } from 'node:util';
 import { EXIT_INVALID, EXIT_OK, EXIT_USAGE, checkConfig, type Output } from './check';
+import { reconcileCommand } from './reconcile';
 import { runCommand, watchCommand } from './run';
 import { connectionSecrets, errorText, redact, wholeStringSecrets } from './secrets';
 
@@ -10,11 +11,13 @@ export type { Output } from './check';
 export const USAGE =
   'usage: mongo-pg-sync validate --config <path> [--offline]' +
   ' | mongo-pg-sync run --config <path> [--full | --retry-failed] [--dry-run]' +
-  ' | mongo-pg-sync run --config <path> --watch';
+  ' | mongo-pg-sync run --config <path> --watch' +
+  ' | mongo-pg-sync reconcile --config <path>';
 
 /**
  * Runs the CLI and returns the exit code: 0 success, 1 invalid config, unreachable
- * database, failed pair or unresolved failed documents, 2 wrong usage. An aborted signal makes run stop before its next batch.
+ * database, failed pair, unresolved failed documents or an inconsistent pair, 2
+ * wrong usage. An aborted signal makes run stop before its next batch.
  */
 export async function main(
   argv: readonly string[],
@@ -63,6 +66,15 @@ export async function main(
           setConnectionStrings,
           secrets,
         );
+      case 'reconcile':
+        return await reconcileCommand(
+          args.config,
+          env,
+          safe,
+          signal,
+          setConnectionStrings,
+          secrets,
+        );
       case 'validate':
         return await validate(args.config, args.offline, env, safe, setConnectionStrings);
     }
@@ -74,7 +86,7 @@ export async function main(
 }
 
 interface CommandLine {
-  command: 'validate' | 'run';
+  command: 'validate' | 'run' | 'reconcile';
   config: string;
   offline: boolean;
   full: boolean;
@@ -108,7 +120,9 @@ function parseCommandLine(argv: readonly string[]): CommandLine | string {
   const [command, ...extra] = parsed.positionals;
   const values = parsed.values;
   if (command === undefined) return 'missing command';
-  if (command !== 'validate' && command !== 'run') return `unknown command "${command}"`;
+  if (command !== 'validate' && command !== 'run' && command !== 'reconcile') {
+    return `unknown command "${command}"`;
+  }
   if (extra.length > 0) return `unexpected argument "${extra.join(' ')}"`;
   if (values.config === undefined || values.config === '') return 'missing --config <path>';
   if (command !== 'validate' && values.offline) return '--offline is only for validate';

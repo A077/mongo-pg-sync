@@ -26,6 +26,8 @@ const STOPPED = 'Stopped by a signal; the remaining pairs did not run.';
 const WATCH_STOPPED = 'Stopped by a signal; no further cycle runs.';
 const DRY_NOTE =
   'Dry run: nothing was written. PostgreSQL was not asked to accept the rows, so rows it would reject are not found.';
+const COUNTS_NOTE =
+  'Counts are compared, not contents: wrong values are not found, and matching counts can still hide a loss.';
 
 let pgContainer: StartedPostgreSqlContainer;
 let mongoContainer: StartedMongoDBContainer;
@@ -80,6 +82,15 @@ function byId(id: unknown): Filter<AnyDoc> {
 
 function at(seconds: number): Date {
   return new Date(Date.UTC(2024, 0, 1, 0, 0, seconds, 123));
+}
+
+function plus(date: Date, ms: number): Date {
+  return new Date(date.getTime() + ms);
+}
+
+async function primaryClock(): Promise<Date> {
+  const reply = await db.admin().command({ hello: 1 });
+  return reply.localTime as Date;
 }
 
 interface Source {
@@ -709,5 +720,166 @@ describe('lost validation connection', () => {
       ],
     });
     await waitForNoBackend(admin, APP);
+  });
+});
+
+describe('reconcile', () => {
+  it('normal situations are consistent: a row and a failure of one document, documents not due yet, a late write above checkpoint - overlap', async () => {
+    const name = 'rec_ok';
+    await createTable(name);
+    const now = await primaryClock();
+    await coll(name).insertMany([
+      { _id: 'r1', n: 1, updatedAt: plus(now, -60000) },
+      { _id: 'r2', n: 2, updatedAt: plus(now, -50000) },
+    ]);
+    // The source's own overlapMs; with the global 0, r5 below would be due.
+    const config = writeConfig(name, { [name]: { overlapMs: 1000 } });
+    expect((await runCli(['run', '--config', config])).code).toBe(0);
+    // 1: r1's newer version fails: r1 has a row and a failure record.
+    await coll(name).updateOne(byId('r1'), { $set: { n: 'x', updatedAt: plus(now, -40000) } });
+    expect((await runCli(['run', '--config', config])).code).toBe(1);
+    expect(await checkpointOf(name)).toEqual(plus(now, -40000));
+    // 2: written after the last run, below U: not due yet.
+    await coll(name).insertMany([
+      { _id: 'r3', n: 3, updatedAt: plus(now, -30000) },
+      { _id: 'r4', n: 4, updatedAt: plus(now, -20000) },
+    ]);
+    // 3: a late write below the checkpoint, above checkpoint - overlap.
+    await coll(name).insertOne({ _id: 'r5', n: 5, updatedAt: plus(now, -40500) });
+    // A record whose cursor PostgreSQL could not hold: -infinity counts below the start.
+    await addRecord(name, '"early"', '-infinity');
+    const seen = spyReadOnly();
+    const result = await runCli(['reconcile', '--config', config]);
+    expect(result).toEqual({
+      code: 0,
+      err: [],
+      out: [
+        `Config: ${config}`,
+        'Offline checks: ok',
+        'PostgreSQL checks: ok',
+        `${name} -> ${name}: consistent (rows 2 <= documents 5; below the next scan's start: rows 2 + failure records 1 >= due 1; the next run reads 4; without a usable cursor date 0)`,
+        COUNTS_NOTE,
+        'All pairs are consistent.',
+      ],
+    });
+    expect(seen).toEqual(['on']);
+  });
+
+  it('a lost row below checkpoint - overlap gives "fewer", a document deleted in MongoDB gives "more"; exit 1', async () => {
+    const config = writeConfig('rec_bad', { rec_few: {}, rec_more: {} });
+    for (const name of ['rec_few', 'rec_more']) {
+      await createTable(name);
+      await coll(name).insertMany([
+        { _id: 'a', n: 1, updatedAt: at(1) },
+        { _id: 'b', n: 2, updatedAt: at(2) },
+        { _id: 'top', n: 3, updatedAt: at(3) },
+      ]);
+    }
+    expect((await runCli(['run', '--config', config])).code).toBe(0);
+    // The row of the checkpoint's document stays: it must not make up for a.
+    await admin.query("DELETE FROM rec_few WHERE id = 'a'");
+    await coll('rec_more').deleteOne(byId('a'));
+    const result = await runCli(['reconcile', '--config', config]);
+    expect(result.out[3]).toMatch(/^rec_few -> rec_few: fewer /);
+    expect(result.code).toBe(1);
+    expect(result.out.slice(3)).toEqual([
+      "rec_few -> rec_few: fewer rows and failure records than documents due (rows 2 <= documents 3; below the next scan's start: rows 1 + failure records 0 < due 2; the next run reads 1; without a usable cursor date 0): documents were lost, or several documents have one key (also from different sources)",
+      "rec_more -> rec_more: more rows than documents (rows 3 > documents 2; below the next scan's start: rows 2 + failure records 0 >= due 1; the next run reads 1; without a usable cursor date 0): documents were deleted in MongoDB, or a document whose key changed left its old row",
+      COUNTS_NOTE,
+      '2 of 2 pairs are not consistent or could not be checked.',
+    ]);
+  });
+
+  it('many recently synced rows do not hide one lost older row', async () => {
+    const name = 'rec_many';
+    await createTable(name);
+    await coll(name).insertMany([
+      { _id: 'old1', n: 1, updatedAt: at(1) },
+      { _id: 'old2', n: 2, updatedAt: at(2) },
+      ...[20, 21, 22, 23, 24].map((s) => ({ _id: `r${String(s)}`, n: s, updatedAt: at(s) })),
+    ]);
+    const config = writeConfig(name, { [name]: { overlapMs: 10000 } });
+    expect((await runCli(['run', '--config', config])).code).toBe(0);
+    await admin.query(`DELETE FROM ${name} WHERE id = 'old1'`);
+    const result = await runCli(['reconcile', '--config', config]);
+    expect(result.code).toBe(1);
+    expect(result.out.slice(3, 4)).toEqual([
+      `${name} -> ${name}: fewer rows and failure records than documents due (rows 6 <= documents 7; below the next scan's start: rows 1 + failure records 0 < due 2; the next run reads 5; without a usable cursor date 0): documents were lost, or several documents have one key (also from different sources)`,
+    ]);
+  });
+
+  it('due follows the meaning of the cursor path in sync: a numeric step indexes an array, a path through an array of objects gives no date', async () => {
+    const config = writeConfig('rec_path', {
+      rec_a0: { cursor: 'a.0', map: { id: '_id' } },
+      rec_mu: { cursor: 'm.u', map: { id: '_id' } },
+    });
+    for (const name of ['rec_a0', 'rec_mu']) {
+      await admin.query(`CREATE TABLE ${name} (id text PRIMARY KEY, ${BOOKKEEPING})`);
+    }
+    await coll('rec_a0').insertMany([
+      { _id: 'x', a: [at(1)] },
+      { _id: 'y', a: { 0: at(2) } },
+      { _id: 'top', a: [at(3)] },
+      { _id: 'none', a: 'no date' },
+    ]);
+    await coll('rec_mu').insertMany([
+      { _id: 'z', m: [{ u: at(1) }] },
+      { _id: 'w0', m: { u: at(1) } },
+      { _id: 'w', m: { u: at(2) } },
+    ]);
+    const run = await runCli(['run', '--config', config]);
+    expect(run.out.slice(3)).toEqual([
+      'rec_a0 -> rec_a0: read 3, written 3, unchanged or older 0, failed 0',
+      'rec_mu -> rec_mu: read 3, written 2, unchanged or older 0, failed 0, skipped 1 (cursor not a date)',
+    ]);
+    // due counts x and y (a plain "$a.0" expression misses x); not z (the
+    // scan's filter alone would count it).
+    const result = await runCli(['reconcile', '--config', config]);
+    expect(result.out.slice(3, 5)).toEqual([
+      "rec_a0 -> rec_a0: consistent (rows 3 <= documents 4; below the next scan's start: rows 2 + failure records 0 >= due 2; the next run reads 1; without a usable cursor date 1)",
+      "rec_mu -> rec_mu: consistent (rows 2 <= documents 3; below the next scan's start: rows 1 + failure records 0 >= due 1; the next run reads 1; without a usable cursor date 1)",
+    ]);
+    expect(result.code).toBe(0);
+  });
+
+  it('without control tables: no checkpoint (due = up to U), nothing created; a pair that cannot be read is not checked, the others are', async () => {
+    const dry = await connect(pgUriOf('drydb'));
+    const locker = await connect(pgUriOf('drydb'));
+    try {
+      await createTable('rec_fresh', dry);
+      await createTable('rec_locked', dry);
+      await coll('rec_fresh').insertOne({ _id: 'f', n: 1, updatedAt: at(1) });
+      const config = writeConfig('rec_fresh', { rec_fresh: {}, rec_locked: {} });
+      await locker.query('BEGIN; LOCK TABLE rec_locked IN ACCESS EXCLUSIVE MODE');
+      const seen = spyReadOnly();
+      const uri = `${pgUriOf('drydb')}?options=${encodeURIComponent('-c lock_timeout=500')}`;
+      const result = await runCli(['reconcile', '--config', config], { ...env, PG_URI: uri });
+      expect(result.code).toBe(1);
+      expect(result.out.slice(3)).toEqual([
+        'rec_fresh -> rec_fresh: fewer rows and failure records than documents due (rows 0 <= documents 1; no checkpoint, all: rows 0 + failure records 0 < due 1; the next run reads 0; without a usable cursor date 0): documents were lost, or several documents have one key (also from different sources)',
+        'rec_locked -> rec_locked: error: canceling statement due to lock timeout',
+        COUNTS_NOTE,
+        '2 of 2 pairs are not consistent or could not be checked.',
+      ]);
+      expect(seen).toEqual(['on']);
+      expect((await dry.query("SELECT to_regnamespace('mongo_pg_sync') AS s")).rows).toEqual([
+        { s: null },
+      ]);
+    } finally {
+      await locker.query('ROLLBACK');
+      await locker.end();
+      await dry.end();
+    }
+  });
+
+  it('a stop signal: not every pair was checked, exit 1', async () => {
+    const name = 'rec_stop';
+    await createTable(name);
+    const config = writeConfig(name, { [name]: {} });
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runCli(['reconcile', '--config', config], env, controller.signal);
+    expect(result.code).toBe(1);
+    expect(result.out.slice(3)).toEqual(['Stopped by a signal; not every pair was checked.']);
   });
 });

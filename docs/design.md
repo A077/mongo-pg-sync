@@ -373,7 +373,8 @@ On SIGTERM or SIGINT: every running pair stops reading and finishes the batch
 being committed; later groups do not start; connections are closed; exit with
 code 0. `run --retry-failed` stops the same way, page by page. `run --watch`
 stops its running cycle the same way, or ends its wait between cycles at once,
-and exits with 0 whatever earlier cycles reported. A second signal, or a hard kill,
+and exits with 0 whatever earlier cycles reported. `reconcile` stops, says that
+not every pair was checked, and exits with 1. A second signal, or a hard kill,
 ends the process at once; PostgreSQL rolls back the open transaction.
 
 ## CLI
@@ -386,7 +387,7 @@ ends the process at once; PostgreSQL rolls back the open transaction.
 | `run ... --dry-run` | Alone, with `--full` or with `--retry-failed`: reads and converts what the same command would read, writes nothing |
 | `run --config <path> --watch` | A cycle every `intervalMs` |
 | `validate --config <path> [--offline]` | Both validation steps |
-| `reconcile` | Compares counts per (source, table) |
+| `reconcile --config <path>` | Compares counts per (source, table) |
 
 `--full` and `--retry-failed` exclude each other; `--watch` takes none of the
 other run options; `--offline` is only for `validate`. Wrong usage exits with 2.
@@ -395,7 +396,7 @@ other run options; `--offline` is only for `validate`. Wrong usage exits with 2.
 default_transaction_read_only = on` (not the client's options: a connection
 string's own `options` replaces them), so PostgreSQL refuses any write: no row,
 failure record, checkpoint, control schema or table. This is a session
-setting, so a dry run needs a direct connection or a pooler in
+setting, so a dry run and reconcile need a direct connection or a pooler in
 session mode; a pooler in transaction mode could hand the setting to another
 client. Missing control tables
 mean no checkpoint and no failures. Each pair prints documents read, converted,
@@ -420,9 +421,59 @@ failure ends the watch (a failed pair, no primary, PostgreSQL refusing
 connections): it is printed and the next cycle runs at its time. The MongoDB
 client stays open between cycles.
 
-While MongoDB is being written to, counts cannot match exactly. Reconcile
-therefore checks a range: rows + failures must lie between the number of
-documents up to U and the total. It compares counts, not contents.
+**Reconcile** writes nothing: read-only connections as in a dry run, no control
+tables created. For each pair:
+
+- from: the pair's checkpoint minus its `overlapMs` (the source's own value
+  when set). The next scan starts there, so a document below it is never read
+  again, while a late write above it still is;
+- rows: rows of the table with `_sync_source` = the source; rowsDue: those
+  with `_sync_version` below from;
+- failedDue: failure records of the pair with a cursor below from;
+- total: all documents of the collection;
+- due: documents that sync copies or records (the scan's filter matches and the
+  cursor path, read as a row reads it, gives a valid date) whose cursor is
+  below from.
+
+Without a checkpoint all rows and all records count, and due is the documents
+up to U. from is computed and compared in PostgreSQL (a -infinity cursor is
+below it) and MongoDB gets the same instant.
+
+A pair is consistent when rows <= total and rowsDue + failedDue >= due. The
+line shows both comparisons with their numbers. Only rows and records below
+from count against due: with all rows, each document updated since from (50
+documents updated in the last 5 minutes, with an `overlapMs` of 5 minutes)
+would hide one lost older row. The range "rows + failures between the
+documents up to U and the total" gave false alarms in three normal situations:
+a document copied once whose newer version failed has a row and a failure
+record; documents between the last checkpoint and U are not due yet on a live
+system; a write that becomes visible late can have a cursor below the
+checkpoint, and the next overlap copies it. Also reported, without changing
+the verdict: documents up to U that the next run reads (some are copied
+already), and documents without a usable cursor date (missing, not a date, an
+array, or a path that crosses an array), which sync never copies. "Fewer" can
+mean lost documents or several documents with one key (also from different
+sources); "more" can mean documents deleted in MongoDB or a document whose key
+changed, whose old row stays.
+
+Each of these can still hide one lost row: a document with both a row and a
+failure record below from; a row of a document deleted in MongoDB, or whose
+key changed; a failure record of a document that no longer exists; an old row
+of a document updated to a cursor at or above from and not copied again yet.
+One alarm is not a lost row: a document whose cursor went down below from
+after a version at or above from was copied or recorded gives "fewer", because
+sync never copies that version.
+
+The reads come in this order, which keeps the rule true while sync and writers
+run: rows, failures and checkpoints of all pairs in one PostgreSQL REPEATABLE
+READ snapshot (each pair under its own savepoint, so an error costs only that
+pair); then the `hello` on the primary; then the MongoDB counts, computed by
+the server, causal and majority at its T. A pair that cannot be checked is
+printed like a failed pair and does not stop the others. Exit 0 when all pairs
+are consistent, 1 otherwise. Reconcile compares counts, not contents, so a row
+with wrong values is not found. A count that goes to a member
+further behind than the one that answered the wait waits until that member
+reaches T, or until a stop signal.
 
 ## Tests
 

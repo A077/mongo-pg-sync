@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { USAGE, main } from '../../src/cli';
+import { verdict, type Counts } from '../../src/reconcile';
 import { exactIdText, parseStoredId } from '../../src/retry';
 import { connectionLost } from '../../src/run';
 import { connectionSecrets } from '../../src/secrets';
@@ -13,7 +14,7 @@ async function run(args: string[]) {
   return { code, out, err };
 }
 
-describe('command line of run and validate', () => {
+describe('command line of run, reconcile and validate', () => {
   it.each([
     [
       ['run', '--config', 'x.json', '--full', '--retry-failed'],
@@ -39,7 +40,14 @@ describe('command line of run and validate', () => {
     [['validate', '--config', 'x.json', '--retry-failed'], '--retry-failed is only for run'],
     [['validate', '--config', 'x.json', '--dry-run'], '--dry-run is only for run'],
     [['validate', '--config', 'x.json', '--watch'], '--watch is only for run'],
+    [['reconcile', '--config', 'x.json', '--full'], '--full is only for run'],
+    [['reconcile', '--config', 'x.json', '--dry-run'], '--dry-run is only for run'],
+    [['reconcile', '--config', 'x.json', '--watch'], '--watch is only for run'],
+    [['reconcile', '--config', 'x.json', '--retry-failed'], '--retry-failed is only for run'],
     [['run', '--config', 'x.json', '--offline'], '--offline is only for validate'],
+    [['reconcile', '--config', 'x.json', '--offline'], '--offline is only for validate'],
+    [['reconcile'], 'missing --config <path>'],
+    [['reconcile', '--config', 'x.json', 'extra'], 'unexpected argument "extra"'],
   ])('%j exits 2 with a message naming the options and the usage line', async (args, message) => {
     expect(await run(args)).toEqual({ code: 2, out: [], err: [message, USAGE] });
   });
@@ -48,7 +56,8 @@ describe('command line of run and validate', () => {
     expect(USAGE).toBe(
       'usage: mongo-pg-sync validate --config <path> [--offline]' +
         ' | mongo-pg-sync run --config <path> [--full | --retry-failed] [--dry-run]' +
-        ' | mongo-pg-sync run --config <path> --watch',
+        ' | mongo-pg-sync run --config <path> --watch' +
+        ' | mongo-pg-sync reconcile --config <path>',
     );
   });
 
@@ -59,6 +68,7 @@ describe('command line of run and validate', () => {
     [['run', '--full', '--dry-run']],
     [['run', '--retry-failed', '--dry-run']],
     [['run', '--watch']],
+    [['reconcile']],
   ])('%j is accepted: it goes on to read the config', async (args) => {
     const path = join(FIXTURES, 'nope.json');
     const [command, ...options] = args as [string, ...string[]];
@@ -148,6 +158,51 @@ describe('stored id texts', () => {
   it('gives undefined for a text EJSON refuses', () => {
     expect(parseStoredId('{"$date":{"$numberLong":"NaN"}}')).toBeUndefined();
     expect(parseStoredId('not json')).toBeUndefined();
+  });
+});
+
+describe('reconcile verdict', () => {
+  const base: Counts = {
+    rows: 5,
+    total: 5,
+    checkpoint: true,
+    rowsDue: 5,
+    failedDue: 0,
+    due: 5,
+    nextRun: 0,
+    noCursor: 0,
+  };
+
+  it.each([
+    ['equal counts', {}, true],
+    ['a row and a failure record of one document', { failedDue: 1 }, true],
+    ['documents not due yet', { rows: 5, total: 7, rowsDue: 3, due: 3, nextRun: 4 }, true],
+    ['fewer rows below the start than due', { rowsDue: 4 }, false],
+    [
+      'recent rows do not make up for a missing older row',
+      { rows: 9, total: 10, rowsDue: 4, due: 5 },
+      false,
+    ],
+    [
+      'a failure record below the start makes up for a missing row',
+      { rowsDue: 4, failedDue: 1 },
+      true,
+    ],
+    ['more rows than documents', { rows: 6 }, false],
+  ])('%s', (_label, change, ok) => {
+    expect(verdict({ ...base, ...change }).ok).toBe(ok);
+  });
+
+  it('shows the counts it compared', () => {
+    expect(verdict({ ...base, rows: 9, total: 10, rowsDue: 4, nextRun: 5 }).text).toBe(
+      "fewer rows and failure records than documents due (rows 9 <= documents 10; below the next scan's start: rows 4 + failure records 0 < due 5; the next run reads 5; without a usable cursor date 0): documents were lost, or several documents have one key (also from different sources)",
+    );
+    expect(verdict({ ...base, rows: 6, checkpoint: false, rowsDue: 6 }).text).toBe(
+      'more rows than documents (rows 6 > documents 5; no checkpoint, all: rows 6 + failure records 0 >= due 5; the next run reads 0; without a usable cursor date 0): documents were deleted in MongoDB, or a document whose key changed left its old row',
+    );
+    expect(verdict(base).text).toBe(
+      "consistent (rows 5 <= documents 5; below the next scan's start: rows 5 + failure records 0 >= due 5; the next run reads 0; without a usable cursor date 0)",
+    );
   });
 });
 

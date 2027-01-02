@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { StartedPostgreSqlContainer } from '@testcontainers/postgresql';
@@ -879,6 +879,48 @@ describe('run --retry-failed and replication lag', () => {
     ]);
     expect(await recordIds(name)).toEqual(['"D"']);
     expect((await admin.query(`SELECT id, v FROM ${name}`)).rows).toEqual([{ id: 'A', v: 'A' }]);
+  });
+});
+
+describe('reconcile and replication lag', () => {
+  it('a document inserted and synced between the PostgreSQL snapshot and the counts gives no alarm', async () => {
+    const name = 'rec_snap';
+    const config = await setUp(
+      name,
+      { [name]: {} },
+      { safetyMarginMs: 500, overlapMs: 0, maxReplicationWaitMs: 60000 },
+    );
+    const now = await primaryClock();
+    await insert(name, ['A', plus(now, -3000)]);
+    expect((await runCli(config)).code).toBe(0);
+    const primaryConfig = join(configDir, `${name}-primary.json`);
+    const parsed = JSON.parse(readFileSync(config, 'utf8')) as { mongo: Record<string, unknown> };
+    parsed.mongo.readPreference = 'primary';
+    writeFileSync(primaryConfig, JSON.stringify(parsed));
+    await setReplication(false);
+    let running: ReturnType<typeof runArgs> | undefined;
+    try {
+      // Puts the lagging member behind the T of reconcile's hello.
+      await insertMajority(`${name}_other`, 'x', now);
+      running = runArgs(['reconcile', '--config', config]);
+      await until('reconcile waits on the lagging member', async () => {
+        return (await opsOnLagging(name)) > 0;
+      });
+      await insertMajority(name, 'N', plus(now, -2000));
+      const synced = await runArgs(['run', '--config', primaryConfig]);
+      expect(synced.out.slice(3)).toEqual([counts(`${name} -> ${name}`, 2, 1, 1)]);
+    } finally {
+      await setReplication(true);
+    }
+    const result = await running;
+    expect(result.code).toBe(0);
+    expect(result.out.slice(3, 4)).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `^${name} -> ${name}: consistent \\(rows 1 <= documents [12]; below the next scan's start: rows 0 \\+ failure records 0 >= due 0;`,
+        ),
+      ),
+    ]);
   });
 });
 
