@@ -33,7 +33,11 @@ its pairs start: PostgreSQL's connection limits are approximate for backends
 that start together, so two simultaneous connections can both be refused where
 one would fit. The connection that validated
 the config stays open: it creates the control tables before the first group and
-counts unresolved failures after the last. At most (largest group, counted in
+counts unresolved failures after the last. If the server ended it meanwhile (the
+count fails with no SQLSTATE, class 08, or 57P01-57P03), the count runs once more
+on a new connection, opened after the lost one is closed and closed afterwards.
+In `run --watch` each cycle opens its own connection for these two steps, and
+no PostgreSQL connection is open between cycles. At most (largest group, counted in
 pairs) + 1 connections are open at once. A pair whose connection cannot be
 opened (for example at `max_connections`) is a failed pair. A group's lines are
 printed when the whole group has finished, in config order, so the output does
@@ -367,7 +371,9 @@ a document is counted as skipped. Neither kind is copied or recorded;
 
 On SIGTERM or SIGINT: every running pair stops reading and finishes the batch
 being committed; later groups do not start; connections are closed; exit with
-code 0. `run --retry-failed` stops the same way, page by page. A second signal, or a hard kill,
+code 0. `run --retry-failed` stops the same way, page by page. `run --watch`
+stops its running cycle the same way, or ends its wait between cycles at once,
+and exits with 0 whatever earlier cycles reported. A second signal, or a hard kill,
 ends the process at once; PostgreSQL rolls back the open transaction.
 
 ## CLI
@@ -378,11 +384,12 @@ ends the process at once; PostgreSQL rolls back the open transaction.
 | `run ... --full` | One cycle that ignores the checkpoints: every pair scans from the beginning, with the same U, causal read and batch transaction. The stored checkpoint never moves back, so an interrupted full run leaves it as it was |
 | `run ... --retry-failed` | Reads the recorded failures again (see "Failed documents") |
 | `run ... --dry-run` | Alone, with `--full` or with `--retry-failed`: reads and converts what the same command would read, writes nothing |
-| `run --watch` | A cycle every `intervalMs` |
+| `run --config <path> --watch` | A cycle every `intervalMs` |
 | `validate --config <path> [--offline]` | Both validation steps |
 | `reconcile` | Compares counts per (source, table) |
 
-`--full` and `--retry-failed` exclude each other; `--offline` is only for `validate`. Wrong usage exits with 2.
+`--full` and `--retry-failed` exclude each other; `--watch` takes none of the
+other run options; `--offline` is only for `validate`. Wrong usage exits with 2.
 
 **Dry run.** Every PostgreSQL connection of a dry run starts with `SET
 default_transaction_read_only = on` (not the client's options: a connection
@@ -401,6 +408,17 @@ rejections are not found. The exit code is 1 when a pair failed or a document
 failed to convert; failures recorded by earlier runs do not count. With
 `--retry-failed` it also reports gone and not found documents, and removes
 nothing.
+
+**Watch.** The config and the converters are read and validated once, at
+start. A cycle starts `intervalMs` after the previous one started (at once if
+that one took longer), measured on a monotonic clock; cycles never overlap.
+Each cycle takes its own `hello` (its own U, T and cluster time) and starts
+with a line with its number and the primary's clock, or the failure of the
+`hello`. Start-up problems exit with 1: an invalid config, PostgreSQL or
+MongoDB unreachable, or the first cycle's `hello` failing. After that no cycle
+failure ends the watch (a failed pair, no primary, PostgreSQL refusing
+connections): it is printed and the next cycle runs at its time. The MongoDB
+client stays open between cycles.
 
 While MongoDB is being written to, counts cannot match exactly. Reconcile
 therefore checks a range: rows + failures must lie between the number of

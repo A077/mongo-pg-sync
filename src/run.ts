@@ -10,16 +10,19 @@ import {
   dryRunPair,
   ensureControlTables,
   pairsInOrder,
+  sqlState,
   syncPair,
   unresolvedFailures,
   type DryResult,
   type Pair,
   type PairResult,
   type SyncOptions,
+  type Unresolved,
 } from './sync';
 import type { ResolvedTable } from './validate-offline';
 
 export const STOPPED = 'Stopped by a signal; the remaining pairs did not run.';
+const WATCH_STOPPED = 'Stopped by a signal; no further cycle runs.';
 const DRY_RUN_NOTE =
   'Dry run: nothing was written. PostgreSQL was not asked to accept the rows, so rows it would reject are not found.';
 
@@ -99,6 +102,114 @@ export async function runCommand(
   } finally {
     await pg.end().catch(() => undefined);
   }
+}
+
+/**
+ * run --watch: one cycle after another, each with its own hello and its own
+ * PostgreSQL connections, none open between cycles. A cycle starts intervalMs
+ * after the previous one started (at once if that one took longer), measured
+ * on a monotonic clock. Only start-up problems end the watch with 1: the
+ * config, the connections at start, the first cycle's hello. A stop ends it
+ * with 0.
+ */
+export async function watchCommand(
+  configArg: string,
+  env: NodeJS.ProcessEnv,
+  output: Output,
+  signal: AbortSignal,
+  setConnectionStrings: (uris: string[]) => void,
+  secrets: () => string[],
+): Promise<number> {
+  const checked = await checkConfig(configArg, false, env, output, setConnectionStrings);
+  if (!checked.ok) return checked.code;
+  await (checked.client as Client).end().catch(() => undefined);
+  const ctx: RunContext = {
+    config: checked.config,
+    tables: checked.tables,
+    env,
+    output,
+    signal,
+    secrets,
+  };
+  const { uriEnv } = ctx.config.mongo;
+  const mongo = await connectMongo(uriEnv, env);
+  if (!mongo.ok) {
+    output.out(`MongoDB: not connected: ${mongo.message}`);
+    return EXIT_INVALID;
+  }
+  // A function, so TypeScript does not narrow the property across awaits.
+  const aborted = () => signal.aborted;
+  const normal: RunMode = { full: false, retryFailed: false, dryRun: false };
+  try {
+    let started = performance.now();
+    for (let cycle = 1; ; cycle++) {
+      if (cycle > 1) {
+        if (!(await waitUntil(started + ctx.config.sync.intervalMs, signal))) {
+          output.out(WATCH_STOPPED);
+          return EXIT_OK;
+        }
+        started = performance.now();
+      }
+      let helloDone = false;
+      try {
+        const hello = await readCycleBounds(mongo.client, uriEnv, env, signal);
+        if (aborted()) {
+          output.out(WATCH_STOPPED);
+          return EXIT_OK;
+        }
+        if (!hello.ok) {
+          output.out(`Cycle ${String(cycle)}: MongoDB: ${hello.message}`);
+          if (cycle === 1) return EXIT_INVALID;
+          continue;
+        }
+        helloDone = true;
+        output.out(`Cycle ${String(cycle)}: primary clock ${hello.bounds.localTime.toISOString()}`);
+        const connection = await connectPostgres(ctx.config.postgres.uriEnv, env);
+        if (!connection.ok) {
+          output.out(`PostgreSQL: not connected: ${connection.message}`);
+          continue;
+        }
+        try {
+          await runCycle(ctx, connection.client, mongo, hello.bounds, normal);
+        } finally {
+          await connection.client.end().catch(() => undefined);
+        }
+      } catch (err) {
+        // As main's last resort, but the watch goes on.
+        output.err(redact(`unexpected error: ${errorText(err)}`, secrets()));
+        if (cycle === 1 && !helloDone) return EXIT_INVALID;
+      }
+      if (aborted()) {
+        output.out(WATCH_STOPPED);
+        return EXIT_OK;
+      }
+    }
+  } finally {
+    await mongo.client.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Resolves true at `target` (performance.now() time), false at once when the
+ * signal aborts. Leaves neither timer nor listener behind; when both fire
+ * together, the signal wins.
+ */
+function waitUntil(target: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(!signal.aborted);
+      },
+      Math.max(0, target - performance.now()),
+    );
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /**
@@ -187,7 +298,7 @@ async function runCycle(
   }
   // Failures recorded by earlier runs do not count in a dry run.
   if (mode.dryRun) return documentFailed ? EXIT_INVALID : EXIT_OK;
-  const unresolved = await unresolvedFailures(pg, groups.flat());
+  const unresolved = await countUnresolved(pg, groups.flat(), config.postgres.uriEnv, env);
   if (unresolved.length > 0) {
     const count = unresolved.reduce((sum, u) => sum + u.count, 0);
     const per = unresolved.map((u) => `${u.source} -> ${u.table}: ${String(u.count)}`).join(', ');
@@ -197,6 +308,49 @@ async function runCycle(
     return EXIT_INVALID;
   }
   return EXIT_OK;
+}
+
+/**
+ * unresolvedFailures on `pg`; when only that connection was lost (the server
+ * ended it while the groups ran), once more on a new connection, opened after
+ * the lost one is closed and closed afterwards.
+ */
+async function countUnresolved(
+  pg: Client,
+  pairs: readonly Pair[],
+  uriEnv: string,
+  env: NodeJS.ProcessEnv,
+): Promise<Unresolved[]> {
+  try {
+    return await unresolvedFailures(pg, pairs);
+  } catch (err) {
+    if (!connectionLost(err)) throw err;
+  }
+  await pg.end().catch(() => undefined);
+  const connection = await connectPostgres(uriEnv, env);
+  if (!connection.ok) throw new Error(connection.message);
+  try {
+    return await unresolvedFailures(connection.client, pairs);
+  } finally {
+    await connection.client.end().catch(() => undefined);
+  }
+}
+
+/**
+ * The connection is gone: no SQLSTATE (pg's "Connection terminated
+ * unexpectedly", or "Client has encountered a connection error and is not
+ * queryable" on a later query), class 08 (connection exception) or 57P01-57P03
+ * (the server shut the backend down, or cannot take it yet).
+ */
+export function connectionLost(err: unknown): boolean {
+  const state = sqlState(err);
+  return (
+    state === undefined ||
+    state.startsWith('08') ||
+    state === '57P01' ||
+    state === '57P02' ||
+    state === '57P03'
+  );
 }
 
 interface Lines {

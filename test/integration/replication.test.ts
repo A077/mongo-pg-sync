@@ -881,3 +881,18 @@ describe('run --retry-failed and replication lag', () => {
     expect((await admin.query(`SELECT id, v FROM ${name}`)).rows).toEqual([{ id: 'A', v: 'A' }]);
   });
 });
+
+describe('run --watch and the primary', () => {
+  it("the first cycle's hello failing ends the watch with 1", async () => {
+    const config = await setUp('watch_hello', { watch_hello: {} }, { intervalMs: 300 });
+    const host = `127.0.0.1:${String(rs.members[1])}`;
+    const result = await runArgs(['run', '--config', config, '--watch'], {
+      ...env,
+      MONGO_URI: `mongodb://${host}/${MONGO_DATABASE}?directConnection=true`,
+    });
+    expect(result.code).toBe(1);
+    expect(result.out.slice(3)).toEqual([
+      `Cycle 1: MongoDB: ${host} (from MONGO_URI) is not the primary of the replica set (isWritablePrimary is false); connect to the replica set (replicaSet=...), not directly to one secondary`,
+    ]);
+  });
+});

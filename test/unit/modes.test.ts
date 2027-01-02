@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { USAGE, main } from '../../src/cli';
 import { exactIdText, parseStoredId } from '../../src/retry';
+import { connectionLost } from '../../src/run';
 import { connectionSecrets } from '../../src/secrets';
 import { documentId, failureLine, storedErrorText } from '../../src/sync';
 import { FIXTURES } from './helpers';
@@ -22,9 +23,22 @@ describe('command line of run and validate', () => {
       ['run', '--config', 'x.json', '--retry-failed', '--full'],
       '--full and --retry-failed cannot be used together',
     ],
+    [
+      ['run', '--config', 'x.json', '--watch', '--full'],
+      '--watch and --full cannot be used together',
+    ],
+    [
+      ['run', '--config', 'x.json', '--watch', '--retry-failed'],
+      '--watch and --retry-failed cannot be used together',
+    ],
+    [
+      ['run', '--config', 'x.json', '--dry-run', '--watch'],
+      '--watch and --dry-run cannot be used together',
+    ],
     [['validate', '--config', 'x.json', '--full'], '--full is only for run'],
     [['validate', '--config', 'x.json', '--retry-failed'], '--retry-failed is only for run'],
     [['validate', '--config', 'x.json', '--dry-run'], '--dry-run is only for run'],
+    [['validate', '--config', 'x.json', '--watch'], '--watch is only for run'],
     [['run', '--config', 'x.json', '--offline'], '--offline is only for validate'],
   ])('%j exits 2 with a message naming the options and the usage line', async (args, message) => {
     expect(await run(args)).toEqual({ code: 2, out: [], err: [message, USAGE] });
@@ -33,7 +47,8 @@ describe('command line of run and validate', () => {
   it('the usage line names every command and option', () => {
     expect(USAGE).toBe(
       'usage: mongo-pg-sync validate --config <path> [--offline]' +
-        ' | mongo-pg-sync run --config <path> [--full | --retry-failed] [--dry-run]',
+        ' | mongo-pg-sync run --config <path> [--full | --retry-failed] [--dry-run]' +
+        ' | mongo-pg-sync run --config <path> --watch',
     );
   });
 
@@ -43,6 +58,7 @@ describe('command line of run and validate', () => {
     [['run', '--dry-run']],
     [['run', '--full', '--dry-run']],
     [['run', '--retry-failed', '--dry-run']],
+    [['run', '--watch']],
   ])('%j is accepted: it goes on to read the config', async (args) => {
     const path = join(FIXTURES, 'nope.json');
     const [command, ...options] = args as [string, ...string[]];
@@ -132,5 +148,22 @@ describe('stored id texts', () => {
   it('gives undefined for a text EJSON refuses', () => {
     expect(parseStoredId('{"$date":{"$numberLong":"NaN"}}')).toBeUndefined();
     expect(parseStoredId('not json')).toBeUndefined();
+  });
+});
+
+describe('connectionLost', () => {
+  it.each([
+    [new Error('Connection terminated unexpectedly'), true],
+    [new Error('Client has encountered a connection error and is not queryable'), true],
+    [{ code: '57P01' }, true],
+    [{ code: '57P02' }, true],
+    [{ code: '57P03' }, true],
+    [{ code: '08006' }, true],
+    [{ code: '08P01' }, true],
+    [{ code: '57014' }, false],
+    [{ code: '42P01' }, false],
+    [{ code: '40P01' }, false],
+  ])('%j: %s', (err, lost) => {
+    expect(connectionLost(err)).toBe(lost);
   });
 });

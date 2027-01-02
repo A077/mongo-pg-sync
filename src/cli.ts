@@ -2,14 +2,15 @@
 import { setMaxListeners } from 'node:events';
 import { parseArgs } from 'node:util';
 import { EXIT_INVALID, EXIT_OK, EXIT_USAGE, checkConfig, type Output } from './check';
-import { runCommand } from './run';
+import { runCommand, watchCommand } from './run';
 import { connectionSecrets, errorText, redact, wholeStringSecrets } from './secrets';
 
 export type { Output } from './check';
 
 export const USAGE =
   'usage: mongo-pg-sync validate --config <path> [--offline]' +
-  ' | mongo-pg-sync run --config <path> [--full | --retry-failed] [--dry-run]';
+  ' | mongo-pg-sync run --config <path> [--full | --retry-failed] [--dry-run]' +
+  ' | mongo-pg-sync run --config <path> --watch';
 
 /**
  * Runs the CLI and returns the exit code: 0 success, 1 invalid config, unreachable
@@ -50,6 +51,9 @@ export async function main(
     const secrets = () => allSecrets;
     switch (args.command) {
       case 'run':
+        if (args.watch) {
+          return await watchCommand(args.config, env, safe, signal, setConnectionStrings, secrets);
+        }
         return await runCommand(
           args.config,
           { full: args.full, retryFailed: args.retryFailed, dryRun: args.dryRun },
@@ -76,9 +80,10 @@ interface CommandLine {
   full: boolean;
   retryFailed: boolean;
   dryRun: boolean;
+  watch: boolean;
 }
 
-const RUN_OPTIONS = ['full', 'retry-failed', 'dry-run'] as const;
+const RUN_OPTIONS = ['full', 'retry-failed', 'dry-run', 'watch'] as const;
 
 function parseCommandLine(argv: readonly string[]): CommandLine | string {
   let parsed;
@@ -91,6 +96,7 @@ function parseCommandLine(argv: readonly string[]): CommandLine | string {
         full: { type: 'boolean', default: false },
         'retry-failed': { type: 'boolean', default: false },
         'dry-run': { type: 'boolean', default: false },
+        watch: { type: 'boolean', default: false },
       },
       allowPositionals: true,
       strict: true,
@@ -113,6 +119,10 @@ function parseCommandLine(argv: readonly string[]): CommandLine | string {
   if (values.full && values['retry-failed']) {
     return '--full and --retry-failed cannot be used together';
   }
+  if (values.watch) {
+    const other = RUN_OPTIONS.find((o) => o !== 'watch' && values[o]);
+    if (other !== undefined) return `--watch and --${other} cannot be used together`;
+  }
   return {
     command,
     config: values.config,
@@ -120,6 +130,7 @@ function parseCommandLine(argv: readonly string[]): CommandLine | string {
     full: values.full,
     retryFailed: values['retry-failed'],
     dryRun: values['dry-run'],
+    watch: values.watch,
   };
 }
 

@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,10 +11,19 @@ import { MONGO_CLIENT_OPTIONS } from '../../src/mongo';
 import * as postgres from '../../src/postgres';
 import { ensureControlTables } from '../../src/sync';
 import { MONGO_DATABASE, insertRaw, mongoUriWithoutAuth, startMongo } from './mongo';
-import { PG_PASSWORD, connect, startPostgres, waitForUpsertLockWait } from './pg';
+import {
+  PG_PASSWORD,
+  connect,
+  startPostgres,
+  until,
+  waitForNoBackend,
+  waitForUpsertLockWait,
+} from './pg';
 
 const BOOKKEEPING = '_sync_version timestamptz NOT NULL, _sync_source text NOT NULL';
+const APP = 'mongo-pg-sync';
 const STOPPED = 'Stopped by a signal; the remaining pairs did not run.';
+const WATCH_STOPPED = 'Stopped by a signal; no further cycle runs.';
 const DRY_NOTE =
   'Dry run: nothing was written. PostgreSQL was not asked to accept the rows, so rows it would reject are not found.';
 
@@ -38,6 +48,7 @@ beforeAll(async () => {
   admin = await connect(pgContainer.getConnectionUri());
   await ensureControlTables(admin);
   await admin.query('CREATE DATABASE drydb');
+  await admin.query('CREATE DATABASE watchdb');
   mongo = new MongoClient(mongoUriWithoutAuth(mongoContainer), MONGO_CLIENT_OPTIONS);
   await mongo.connect();
   db = mongo.db(MONGO_DATABASE);
@@ -543,5 +554,160 @@ describe('run --dry-run', () => {
     expect(real.out.slice(3, 4)).toEqual([
       `${name} -> ${name}: read 2, written 1, unchanged or older 1, failed 0`,
     ]);
+  });
+});
+
+describe('run --watch', () => {
+  it('runs a cycle every intervalMs with its own hello; nothing accumulates and no PostgreSQL connection stays open between cycles; a stop in the wait ends it at once with 0', async () => {
+    const name = 'watch_main';
+    const interval = 1500;
+    await createTable(name);
+    await coll(name).insertOne({ _id: 'w1', n: 1, updatedAt: at(1) });
+    const config = writeConfig(name, { [name]: {} }, { intervalMs: interval });
+    const controller = new AbortController();
+    const out: string[] = [];
+    const running = main(
+      ['run', '--config', config, '--watch'],
+      env,
+      { out: (l) => out.push(l), err: (l) => out.push(l) },
+      controller.signal,
+    );
+    const pairLines = () => out.filter((l) => l.startsWith(`${name} -> ${name}: `)).length;
+    try {
+      await until('cycle 1 ends', () => Promise.resolve(pairLines() >= 1));
+      await waitForNoBackend(admin, APP);
+      const afterFirst = getEventListeners(controller.signal, 'abort').length;
+      await coll(name).insertOne({ _id: 'w2', n: 2, updatedAt: at(2) });
+      await until('w2 is copied by a later cycle', async () => {
+        return (await rows(`SELECT id FROM ${name} WHERE id = 'w2'`)).length === 1;
+      });
+      await until('cycle 3 ends', () => Promise.resolve(pairLines() >= 3));
+      await waitForNoBackend(admin, APP);
+      expect(getEventListeners(controller.signal, 'abort').length).toBe(afterFirst);
+    } finally {
+      const stopped = Date.now();
+      controller.abort();
+      expect(await running).toBe(0);
+      expect(Date.now() - stopped).toBeLessThan(1000);
+    }
+    expect(out.slice(0, 5)).toEqual([
+      `Config: ${config}`,
+      'Offline checks: ok',
+      'PostgreSQL checks: ok',
+      expect.stringMatching(/^Cycle 1: primary clock \d{4}-\d\d-\d\dT[\d:.]+Z$/),
+      `${name} -> ${name}: read 1, written 1, unchanged or older 0, failed 0`,
+    ]);
+    expect(out.at(-1)).toBe(WATCH_STOPPED);
+    const clocks = out
+      .filter((l) => l.startsWith('Cycle '))
+      .map((l) => new Date(l.slice(l.indexOf('clock ') + 6)).getTime());
+    expect(clocks.length).toBeGreaterThanOrEqual(3);
+    for (let i = 1; i < clocks.length; i++) {
+      expect((clocks[i] as number) - (clocks[i - 1] as number)).toBeGreaterThanOrEqual(
+        interval - 100,
+      );
+    }
+  });
+
+  it('a cycle failure does not end it: PostgreSQL refusing connections, a failed pair; the next cycle runs', async () => {
+    const name = 'watch_fail';
+    const watchDb = await connect(pgUriOf('watchdb'));
+    await createTable(name, watchDb);
+    await coll(name).insertOne({ _id: 'x1', n: 1, updatedAt: at(1) });
+    const config = writeConfig(name, { [name]: {} }, { intervalMs: 300 });
+    const controller = new AbortController();
+    const out: string[] = [];
+    const running = main(
+      ['run', '--config', config, '--watch'],
+      { ...env, PG_URI: pgUriOf('watchdb') },
+      { out: (l) => out.push(l), err: (l) => out.push(l) },
+      controller.signal,
+    );
+    const seen = (text: string) => () => Promise.resolve(out.some((l) => l.includes(text)));
+    try {
+      await until('cycle 1 ends', seen(`${name} -> ${name}: read 1`));
+      await admin.query('ALTER DATABASE watchdb ALLOW_CONNECTIONS false');
+      await until('a cycle cannot connect', seen('PostgreSQL: not connected: '));
+      await admin.query('ALTER DATABASE watchdb ALLOW_CONNECTIONS true');
+      await watchDb.query(`
+        CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+          $$BEGIN RAISE EXCEPTION 'closed for today'; END$$;
+        CREATE TRIGGER refuse BEFORE INSERT OR UPDATE ON ${name} FOR EACH ROW EXECUTE FUNCTION refuse();
+      `);
+      await coll(name).insertOne({ _id: 'x2', n: 2, updatedAt: at(2) });
+      await until('a pair fails', seen(`${name} -> ${name}: error: closed for today`));
+      await watchDb.query(`DROP TRIGGER refuse ON ${name}`);
+      await until('x2 is copied', async () => {
+        return (await watchDb.query(`SELECT id FROM ${name} WHERE id = 'x2'`)).rows.length === 1;
+      });
+    } finally {
+      await admin.query('ALTER DATABASE watchdb ALLOW_CONNECTIONS true');
+      controller.abort();
+      await watchDb.end();
+    }
+    expect(await running).toBe(0);
+    expect(out).toContain('A pair failed.');
+    expect(out.at(-1)).toBe(WATCH_STOPPED);
+  });
+
+  it('start-up problems end it with 1; a stop before the first cycle ends it with 0', async () => {
+    const name = 'watch_start';
+    await createTable(name);
+    const config = writeConfig(name, { [name]: {} }, { intervalMs: 300 });
+    const noMongo = await runCli(['run', '--config', config, '--watch'], { PG_URI: env.PG_URI });
+    expect(noMongo.code).toBe(1);
+    expect(noMongo.out.slice(3)).toEqual([
+      'MongoDB: not connected: environment variable MONGO_URI is not set; it must hold the MongoDB connection string (mongo.uriEnv)',
+    ]);
+    const noPg = await runCli(['run', '--config', config, '--watch'], { MONGO_URI: env.MONGO_URI });
+    expect(noPg.code).toBe(1);
+    const controller = new AbortController();
+    controller.abort();
+    const stopped = await runCli(['run', '--config', config, '--watch'], env, controller.signal);
+    expect(stopped.code).toBe(0);
+    expect(stopped.out.slice(3)).toEqual([WATCH_STOPPED]);
+  });
+});
+
+describe('lost validation connection', () => {
+  it('the count of unresolved failures runs on a new connection; a run that copied everything ends with 0', async () => {
+    const name = 'lost_count';
+    await waitForNoBackend(admin, APP);
+    await createTable(name);
+    await coll(name).insertOne({ _id: 'l1', n: 1, updatedAt: at(1) });
+    await admin.query(`INSERT INTO ${name} VALUES ('l1', 0, $1, $2)`, [at(0), name]);
+    const config = writeConfig(name, { [name]: {} });
+    const locker = await connect(pgContainer.getConnectionUri());
+    await locker.query(`BEGIN; SELECT * FROM ${name} WHERE id = 'l1' FOR UPDATE`);
+    let running: ReturnType<typeof runCli> | undefined;
+    try {
+      running = runCli(['run', '--config', config]);
+      await waitForUpsertLockWait(admin, name);
+      const { rows: idle } = await admin.query<{ pid: number }>(
+        `SELECT pid FROM pg_stat_activity WHERE application_name = $1 AND state = 'idle'`,
+        [APP],
+      );
+      expect(idle).toHaveLength(1);
+      const pid = (idle[0] as { pid: number }).pid;
+      await admin.query('SELECT pg_terminate_backend($1)', [pid]);
+      await until('the validation backend is gone', async () => {
+        return (await rows('SELECT 1 FROM pg_stat_activity WHERE pid = $1', [pid])).length === 0;
+      });
+    } finally {
+      await locker.query('ROLLBACK');
+      await locker.end();
+    }
+    const result = await running;
+    expect(result).toEqual({
+      code: 0,
+      err: [],
+      out: [
+        `Config: ${config}`,
+        'Offline checks: ok',
+        'PostgreSQL checks: ok',
+        `${name} -> ${name}: read 1, written 1, unchanged or older 0, failed 0`,
+      ],
+    });
+    await waitForNoBackend(admin, APP);
   });
 });
