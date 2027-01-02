@@ -786,3 +786,98 @@ describe('the server must be the primary of a replica set', () => {
     expect(await checkpoint('standalone')).toBeUndefined();
   });
 });
+
+function runArgs(args: string[], runEnv = env, signal?: AbortSignal) {
+  const out: string[] = [];
+  const err: string[] = [];
+  return main(args, runEnv, { out: (l) => out.push(l), err: (l) => err.push(l) }, signal).then(
+    (code) => ({ code, out, err }),
+  );
+}
+
+async function addRecord(table: string, id: string, cursor: Date): Promise<void> {
+  await admin.query(
+    `INSERT INTO mongo_pg_sync.failed_documents (source, target_table, document_id, cursor_value, error)
+     VALUES ($1, $1, $2, $3, 'recorded earlier')`,
+    [table, id, cursor],
+  );
+}
+
+async function recordIds(table: string): Promise<string[]> {
+  const { rows } = await admin.query<{ document_id: string }>(
+    `SELECT document_id FROM mongo_pg_sync.failed_documents
+      WHERE source = $1 AND target_table = $1 ORDER BY document_id`,
+    [table],
+  );
+  return rows.map((r) => r.document_id);
+}
+
+describe('run --retry-failed and replication lag', () => {
+  it('(a) the document of a record is only on the primary yet: the lookup waits for the lagging member, fails, and keeps the record', async () => {
+    const name = 'retry_lag';
+    const config = await setUp(
+      name,
+      { [name]: {} },
+      { safetyMarginMs: 500, overlapMs: 0, maxReplicationWaitMs: 1500 },
+    );
+    const now = await primaryClock();
+    await insert(name, ['B', plus(now, -1000)]);
+    await untilOnLagging(name, 'B');
+    await setReplication(false);
+    try {
+      // As recorded by a run that read from the primary.
+      await insertMajority(name, 'D', plus(now, -500));
+      await addRecord(name, '"D"', plus(now, -500));
+      const result = await runArgs(['run', '--config', config, '--retry-failed']);
+      expect(result.code).toBe(1);
+      expect(result.out.slice(3)).toEqual([
+        expect.stringMatching(new RegExp(`^${name} -> ${name}${WAIT_ERROR.source}`)),
+        'A pair failed.',
+      ]);
+      expect(await recordIds(name)).toEqual(['"D"']);
+    } finally {
+      await setReplication(true);
+    }
+  });
+
+  it('(b) each page of records gets a hello after it was read: a document and its record written while an earlier page ran are waited for, not removed', async () => {
+    const name = 'retry_page';
+    const config = await setUp(
+      name,
+      { [name]: {} },
+      { batchSize: 1, safetyMarginMs: 500, overlapMs: 0, maxReplicationWaitMs: 1500 },
+    );
+    const now = await primaryClock();
+    await insert(name, ['A', plus(now, -1000)]);
+    await untilOnLagging(name, 'A');
+    await admin.query(`INSERT INTO ${name} VALUES ('A', 'old', '2000-01-01', $1)`, [name]);
+    await addRecord(name, '"A"', plus(now, -1000));
+    const locker = await connect(pgContainer.getConnectionUri());
+    await locker.query(`BEGIN; SELECT * FROM ${name} WHERE id = 'A' FOR UPDATE`);
+    let running: ReturnType<typeof runArgs> | undefined;
+    let result: Awaited<ReturnType<typeof runArgs>>;
+    try {
+      try {
+        running = runArgs(['run', '--config', config, '--retry-failed']);
+        await waitForLockWait(admin, APP);
+        await setReplication(false);
+        // D's document_id sorts after A's: it is on the second page.
+        await insertMajority(name, 'D', plus(now, -500));
+        await addRecord(name, '"D"', plus(now, -500));
+      } finally {
+        await locker.query('ROLLBACK');
+        await locker.end();
+      }
+      result = await running;
+    } finally {
+      await setReplication(true);
+    }
+    expect(result.code).toBe(1);
+    expect(result.out.slice(3)).toEqual([
+      expect.stringMatching(new RegExp(`^${name} -> ${name}${WAIT_ERROR.source}`)),
+      'A pair failed.',
+    ]);
+    expect(await recordIds(name)).toEqual(['"D"']);
+    expect((await admin.query(`SELECT id, v FROM ${name}`)).rows).toEqual([{ id: 'A', v: 'A' }]);
+  });
+});

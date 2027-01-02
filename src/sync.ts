@@ -62,7 +62,25 @@ export interface SyncOptions {
   safetyMarginMs: number;
   overlapMs: number;
   maxReplicationWaitMs: number;
+  /** run --full: scan from the beginning, as if the pair had no checkpoint. */
+  full?: boolean;
 }
+
+/** What a dry run found for one pair; nothing of it was written. */
+export interface DryResult {
+  read: number;
+  /** Rows built; PostgreSQL was not asked whether it accepts them. */
+  converted: number;
+  failed: number;
+  skipped: number;
+  /** The first DRY_RUN_SHOWN failures, each made by failureLine. */
+  shown: string[];
+  /** Failures beyond those shown. */
+  more: number;
+}
+
+export const DRY_RUN_SHOWN = 10;
+const FAILURE_LINE_LENGTH = 300;
 
 const JSON_OIDS = new Set([114, 3802]);
 
@@ -167,10 +185,11 @@ export async function unresolvedFailures(
 }
 
 /**
- * Copies the documents of one pair from the saved checkpoint on. Each batch is
- * one PostgreSQL transaction: rows, failed documents and checkpoint commit
- * together or not at all. An aborted signal stops before the next batch, or
- * ends the wait for the first reply; either way the totals so far are returned.
+ * Copies the documents of one pair from the saved checkpoint on (from the
+ * beginning with options.full). Each batch is one PostgreSQL transaction: rows,
+ * failed documents and checkpoint commit together or not at all. An aborted
+ * signal stops before the next batch, or ends the wait for the first reply;
+ * either way the totals so far are returned.
  */
 export async function syncPair(
   pg: Client,
@@ -180,13 +199,52 @@ export async function syncPair(
   signal: AbortSignal,
 ): Promise<PairResult> {
   const total: PairResult = { read: 0, written: 0, unchanged: 0, failed: 0, skipped: 0 };
+  await scanPair(pg, db, pair, options, signal, false, async (spec, upsert, docs) => {
+    const result = await writeBatch(pg, pair, spec, upsert, docs, options.secrets);
+    for (const k of Object.keys(total) as (keyof PairResult)[]) total[k] += result[k];
+  });
+  return total;
+}
+
+/**
+ * Reads exactly what syncPair would read and converts it, but writes nothing.
+ * Missing control tables mean no checkpoint.
+ */
+export async function dryRunPair(
+  pg: Client,
+  db: Db,
+  pair: Pair,
+  options: SyncOptions,
+  signal: AbortSignal,
+): Promise<DryResult> {
+  const total = emptyDryResult();
+  await scanPair(pg, db, pair, options, signal, true, (spec, _upsert, docs) => {
+    convertOnly(pair, spec, docs, options.secrets, total);
+    return Promise.resolve();
+  });
+  return total;
+}
+
+export function emptyDryResult(): DryResult {
+  return { read: 0, converted: 0, failed: 0, skipped: 0, shown: [], more: 0 };
+}
+
+async function scanPair(
+  pg: Client,
+  db: Db,
+  pair: Pair,
+  options: SyncOptions,
+  signal: AbortSignal,
+  dryRun: boolean,
+  handle: (spec: TargetSpec, upsert: string, docs: Document[]) => Promise<void>,
+): Promise<void> {
   // A function, so TypeScript does not narrow the property across awaits.
   const aborted = () => signal.aborted;
-  if (aborted()) return total;
+  if (aborted()) return;
 
   const spec = await rowSpec(pg, pair);
   const upsert = upsertSql(pair, spec);
-  const from = await readCheckpoint(pg, pair);
+  const from = options.full === true ? undefined : await readCheckpoint(pg, pair, dryRun);
 
   // Never above U, so the checkpoint never passes it. $gte, never $gt:
   // documents with the checkpoint's own timestamp may not all have been read.
@@ -199,35 +257,21 @@ export async function syncPair(
   if (from !== undefined) {
     range.$gte = new Date(from.getTime() - (pair.overlapMs ?? options.overlapMs));
   }
-  if (aborted()) return total;
-  // Both from the same hello reply. Without the cluster time, a member that
-  // does not know a time as late as T refuses the read at once (code 72).
-  const session = db.client.startSession({ causalConsistency: true });
-  session.advanceClusterTime(options.bounds.clusterTime);
-  session.advanceOperationTime(options.bounds.operationTime);
+  if (aborted()) return;
+  const session = causalSession(db, options.bounds);
   const collection = db.collection(pair.collection);
   let cursor: FindCursor<Document> | undefined;
   try {
     const caughtUp = await waitForMember(collection, session, options, signal);
-    if (caughtUp === STOPPED) return total;
+    if (caughtUp === STOPPED) return;
     // The scan keeps T and its own limit on the first reply: it may go to
     // another member than the small read did.
     const wait = new AbortController();
     cursor = collection.find(
       { [pair.cursor]: range },
       {
-        session,
+        ...readOptions(session, options, wait.signal),
         sort: { [pair.cursor]: 1, _id: 1 },
-        readConcern: { level: 'majority' },
-        readPreference: options.readPreference,
-        batchSize: options.batchSize,
-        useBigInt64: true,
-        // A stored string with invalid UTF-8 would otherwise throw at the same
-        // document on every run; without validation the bad bytes become U+FFFD.
-        enableUtf8Validation: false,
-        // Aborted only before the first reply: the cursor keeps it for its whole
-        // life, and once aborted every later next() throws.
-        signal: wait.signal,
       },
     );
     const scan = cursor;
@@ -238,7 +282,7 @@ export async function syncPair(
       options.maxReplicationWaitMs,
       scanMessage(pair, options.maxReplicationWaitMs),
     );
-    if (first === STOPPED) return total;
+    if (first === STOPPED) return;
     let pending: Document | null | undefined = first;
     const next = async (): Promise<Document | null> => {
       if (pending === undefined) return scan.next();
@@ -254,8 +298,7 @@ export async function syncPair(
         docs.push(doc);
       }
       if (docs.length === 0 || aborted()) break;
-      const result = await writeBatch(pg, pair, spec, upsert, docs, options.secrets);
-      for (const k of Object.keys(total) as (keyof PairResult)[]) total[k] += result[k];
+      await handle(spec, upsert, docs);
       if (docs.length < options.batchSize) break;
     }
   } finally {
@@ -264,10 +307,45 @@ export async function syncPair(
     await cursor?.close().catch(() => undefined);
     await session.endSession().catch(() => undefined);
   }
-  return total;
 }
 
-const STOPPED = Symbol('stopped');
+/**
+ * A causally consistent session at the primary's operation time T. Both values
+ * come from the same hello reply. Without the cluster time, a member that does
+ * not know a time as late as T refuses the read at once (code 72).
+ */
+export function causalSession(db: Db, bounds: CycleBounds): ClientSession {
+  const session = db.client.startSession({ causalConsistency: true });
+  session.advanceClusterTime(bounds.clusterTime);
+  session.advanceOperationTime(bounds.operationTime);
+  return session;
+}
+
+/**
+ * The read options of the scan, also used by the retry: the same options give
+ * the same document ids (useBigInt64 keeps an Int64 an Int64).
+ */
+export function readOptions(
+  session: ClientSession,
+  options: Pick<SyncOptions, 'readPreference' | 'batchSize'>,
+  signal: AbortSignal,
+) {
+  return {
+    session,
+    readConcern: { level: 'majority' as const },
+    readPreference: options.readPreference,
+    batchSize: options.batchSize,
+    useBigInt64: true,
+    // A stored string with invalid UTF-8 would otherwise throw at the same
+    // document on every run; without validation the bad bytes become U+FFFD.
+    enableUtf8Validation: false,
+    // Aborted only before the first reply: the cursor keeps it for its whole
+    // life, and once aborted every later next() throws.
+    signal,
+  };
+}
+
+export const STOPPED = Symbol('stopped');
 
 /**
  * Waits until a member of the read preference has reached T: one small read
@@ -278,10 +356,10 @@ const STOPPED = Symbol('stopped');
  * settles at once), so the session never ends under a running read, and the
  * stop wins over a timeout that arrives with it.
  */
-async function waitForMember(
+export async function waitForMember(
   collection: Collection,
   session: ClientSession,
-  options: SyncOptions,
+  options: Pick<SyncOptions, 'readPreference' | 'maxReplicationWaitMs'>,
   stop: AbortSignal,
 ): Promise<typeof STOPPED | undefined> {
   // A function, so TypeScript does not narrow the value across the await.
@@ -328,7 +406,7 @@ async function waitForMember(
  * on the client only: on a member that is behind, it keeps waiting, and then
  * leaves an idle cursor until the server's cursor timeout.
  */
-async function firstReply(
+export async function firstReply(
   cursor: FindCursor<Document>,
   wait: AbortController,
   stop: AbortSignal,
@@ -397,7 +475,7 @@ export interface TargetSpec extends RowSpec {
   sourceType: string;
 }
 
-async function rowSpec(pg: Client, pair: Pair): Promise<TargetSpec> {
+export async function rowSpec(pg: Client, pair: Pair): Promise<TargetSpec> {
   const types = await pg.query<TableColumn>(
     `SELECT a.attname, a.atttypid::int AS typid, t.typcategory::text AS typcategory,
             format_type(a.atttypid, a.atttypmod) AS type
@@ -462,12 +540,32 @@ ON CONFLICT (${list('', pair.key)}) DO UPDATE
 RETURNING 1`;
 }
 
-async function readCheckpoint(pg: Client, pair: Pair): Promise<Date | undefined> {
+/** With mayBeMissing (a read-only run), missing control tables mean no checkpoint. */
+async function readCheckpoint(
+  pg: Client,
+  pair: Pair,
+  mayBeMissing: boolean,
+): Promise<Date | undefined> {
+  if (mayBeMissing && !(await controlTableExists(pg, 'checkpoints'))) return undefined;
   const result = await pg.query<{ cursor_value: Date }>(
     'SELECT cursor_value FROM mongo_pg_sync.checkpoints WHERE source = $1 AND target_table = $2',
     [pair.source, pair.table],
   );
   return result.rows[0]?.cursor_value;
+}
+
+/**
+ * Checked before a control table is read where it may be missing (dry run,
+ * reconcile): a failed statement would abort the transaction around it.
+ */
+export async function controlTableExists(
+  pg: Client,
+  table: 'checkpoints' | 'failed_documents',
+): Promise<boolean> {
+  const result = await pg.query<{ found: boolean }>('SELECT to_regclass($1) IS NOT NULL AS found', [
+    `mongo_pg_sync.${table}`,
+  ]);
+  return result.rows[0]?.found === true;
 }
 
 /** id: _id as canonical Extended JSON. */
@@ -484,14 +582,26 @@ interface Failure {
   error: string;
 }
 
-async function writeBatch(
-  pg: Client,
-  pair: Pair,
-  spec: RowSpec,
-  upsert: string,
-  docs: readonly Document[],
-  secrets: readonly string[],
-): Promise<PairResult> {
+/**
+ * The record version seen by the retry (xmin), per document id, and the
+ * records of documents that are gone. A record is removed only if it is still
+ * the one the retry read, or (for a success) under the rule of clearFailures.
+ */
+export interface RetryWrite {
+  seen: ReadonlyMap<string, string>;
+  gone: readonly string[];
+}
+
+interface PreparedBatch {
+  result: PairResult;
+  rows: Prepared[];
+  failures: Failure[];
+  /** The last valid cursor of the batch (a scan's highest); undefined when none can be a checkpoint. */
+  checkpoint: Date | undefined;
+}
+
+/** Cursor, id and row of each document; no database access. */
+function prepareBatch(pair: Pair, spec: RowSpec, docs: readonly Document[]): PreparedBatch {
   const result: PairResult = { read: docs.length, written: 0, unchanged: 0, failed: 0, skipped: 0 };
   const rows: Prepared[] = [];
   const failures: Failure[] = [];
@@ -519,7 +629,69 @@ async function writeBatch(
       failures.push({ id, version, error: errorText(err) });
     }
   }
-  if (rows.length === 0 && failures.length === 0) return result;
+  return { result, rows, failures, checkpoint };
+}
+
+/** The dry run's part of a batch: conversion only, at most DRY_RUN_SHOWN failures kept. */
+export function convertOnly(
+  pair: Pair,
+  spec: RowSpec,
+  docs: readonly Document[],
+  secrets: readonly string[],
+  into: DryResult,
+): void {
+  const { result, rows, failures } = prepareBatch(pair, spec, docs);
+  into.read += result.read;
+  into.skipped += result.skipped;
+  into.converted += rows.length;
+  into.failed += failures.length;
+  for (const failure of failures) {
+    if (into.shown.length < DRY_RUN_SHOWN) {
+      into.shown.push(failureLine(failure.id, failure.error, secrets));
+    } else {
+      into.more++;
+    }
+  }
+}
+
+/**
+ * One printed line for a failed document of a dry run. The order matters: the
+ * secrets are cut first, while they are whole; a control character replaced
+ * earlier could break a password apart, and a cut made earlier could leave its
+ * start. Control characters (C0, DEL, C1, U+2028, U+2029) would let a value
+ * forge further output lines.
+ */
+export function failureLine(id: string, error: string, secrets: readonly string[]): string {
+  const clean = storedErrorText(`${id}: ${error}`, secrets).replace(
+    // eslint-disable-next-line no-control-regex -- control characters are what it removes
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    ' ',
+  );
+  const points = Array.from(clean);
+  return points.length <= FAILURE_LINE_LENGTH
+    ? clean
+    : `${points.slice(0, FAILURE_LINE_LENGTH).join('')}...`;
+}
+
+/**
+ * Writes one batch in one transaction. Without `retry` (a scan) it also moves
+ * the checkpoint. With `retry` it never touches the checkpoint: a retried
+ * document may be newer than U, and a checkpoint moved past it would skip
+ * documents that no scan has read yet.
+ */
+export async function writeBatch(
+  pg: Client,
+  pair: Pair,
+  spec: RowSpec,
+  upsert: string,
+  docs: readonly Document[],
+  secrets: readonly string[],
+  retry?: RetryWrite,
+): Promise<PairResult> {
+  const { result, rows, failures, checkpoint } = prepareBatch(pair, spec, docs);
+  if (rows.length === 0 && failures.length === 0 && (retry?.gone.length ?? 0) === 0) {
+    return result;
+  }
 
   const succeeded: Prepared[] = [];
   /**
@@ -556,9 +728,14 @@ async function writeBatch(
     await pg.query('SET CONSTRAINTS ALL IMMEDIATE');
     for (const part of bySize(rows)) await apply(part);
     await recordFailures(pg, pair, failures, secrets);
-    await clearFailures(pg, pair, succeeded);
+    if (retry !== undefined) {
+      await clearRetried(pg, pair, succeeded, retry.seen);
+      await removeGone(pg, pair, retry.gone, retry.seen);
+    } else {
+      await clearFailures(pg, pair, succeeded);
+    }
     // Undefined when the batch held only cursors before PostgreSQL's range.
-    if (checkpoint !== undefined) {
+    if (retry === undefined && checkpoint !== undefined) {
       await pg.query(
         `INSERT INTO mongo_pg_sync.checkpoints AS c (source, target_table, cursor_value)
          VALUES ($1, $2, $3::timestamptz)
@@ -651,10 +828,15 @@ async function recordFailures(
  * document on every run, and a NUL inside a connection string would hide it
  * from redact(). Then connection strings and passwords become "***": a
  * converter can read them from the environment, and PostgreSQL quotes a
- * rejected value in some messages.
+ * rejected value in some messages. Each secret is also cut in its JSON-escaped
+ * form: a document id (documentId) or a converter's JSON.stringify of a
+ * document escapes a quote, a backslash or a control character, so the raw
+ * secret is not in that text. redact() cuts the longest first, and the escaped
+ * form is never shorter than the raw one.
  */
 export function storedErrorText(text: string, secrets: readonly string[]): string {
-  return redact(text.replaceAll('\u0000', ''), secrets);
+  const escaped = secrets.map((s) => JSON.stringify(s).slice(1, -1));
+  return redact(text.replaceAll('\u0000', ''), [...new Set([...secrets, ...escaped])]);
 }
 
 /** Runs after recordFailures: a version that succeeded clears failures of itself and older versions only. */
@@ -675,6 +857,51 @@ async function clearFailures(
       succeeded.map((r) => r.id),
       succeeded.map((r) => timestampText(r.version)),
     ],
+  );
+}
+
+/**
+ * A retried document that PostgreSQL accepted removes its record under the
+ * rule of clearFailures, and also when the record is still the version the
+ * retry read (same xmin), even if the document's cursor is now lower.
+ * A record replaced by another run meanwhile has a new xmin.
+ */
+async function clearRetried(
+  pg: Client,
+  pair: Pair,
+  succeeded: readonly Prepared[],
+  seen: ReadonlyMap<string, string>,
+): Promise<void> {
+  if (succeeded.length === 0) return;
+  await pg.query(
+    `DELETE FROM mongo_pg_sync.failed_documents f
+      USING unnest($3::text[], $4::timestamptz[], $5::text[]) AS d(id, version, seen)
+      WHERE f.source = $1 AND f.target_table = $2 AND f.document_id = d.id
+        AND (f.cursor_value <= d.version OR f.xmin::text = d.seen)`,
+    [
+      pair.source,
+      pair.table,
+      succeeded.map((r) => r.id),
+      succeeded.map((r) => timestampText(r.version)),
+      succeeded.map((r) => seen.get(r.id) ?? ''),
+    ],
+  );
+}
+
+/** Records of documents that do not exist, removed only if no other run replaced them meanwhile. */
+async function removeGone(
+  pg: Client,
+  pair: Pair,
+  gone: readonly string[],
+  seen: ReadonlyMap<string, string>,
+): Promise<void> {
+  if (gone.length === 0) return;
+  await pg.query(
+    `DELETE FROM mongo_pg_sync.failed_documents f
+      USING unnest($3::text[], $4::text[]) AS d(id, seen)
+      WHERE f.source = $1 AND f.target_table = $2 AND f.document_id = d.id
+        AND f.xmin::text = d.seen`,
+    [pair.source, pair.table, gone, gone.map((id) => seen.get(id) ?? '')],
   );
 }
 
@@ -797,11 +1024,11 @@ function describeResult(value: unknown): string {
   return `a ${typeof value}`;
 }
 
-function documentId(doc: Document): string {
+export function documentId(doc: Document): string {
   return BSON.EJSON.stringify(doc._id, { relaxed: false });
 }
 
-function sqlState(err: unknown): string | undefined {
+export function sqlState(err: unknown): string | undefined {
   const code = (err as { code?: unknown } | null)?.code;
   return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
 }

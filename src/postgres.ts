@@ -14,6 +14,7 @@ export type ConnectResult = { ok: true; client: Client } | { ok: false; message:
 export async function connectPostgres(
   uriEnv: string,
   env: NodeJS.ProcessEnv,
+  options: { readOnly?: boolean } = {},
 ): Promise<ConnectResult> {
   const uri = env[uriEnv];
   if (uri === undefined || uri === '') {
@@ -68,6 +69,23 @@ export async function connectPostgres(
         secrets,
       ),
     };
+  }
+  if (options.readOnly === true) {
+    // The first statement, not the client's options: a connection string's own
+    // "options" parameter replaces the client's. PostgreSQL then refuses every
+    // write (25006), whatever statement asks for it.
+    try {
+      await client.query('SET default_transaction_read_only = on');
+    } catch (err) {
+      await client.end().catch(() => undefined);
+      return {
+        ok: false,
+        message: redact(
+          `cannot make the PostgreSQL connection read-only (from ${uriEnv}): ${errorText(err)}`,
+          secrets,
+        ),
+      };
+    }
   }
   return { ok: true, client };
 }

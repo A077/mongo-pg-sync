@@ -304,21 +304,58 @@ is stored: first each NUL character is removed (PostgreSQL refuses U+0000 in
 text, which would fail the pair at the same document on every run), then both
 connection strings and their passwords are replaced with `***` (a converter can
 read them from the environment, and a quoted value may be one), in any letter
-case, longest first. In this order, a NUL inside a connection string cannot hide
-it.
+case, longest first. Each is also replaced in its JSON-escaped form (as
+`JSON.stringify` writes it, without the quotes): a document id, and a converter
+error that quotes a document as JSON, escape a double quote, a backslash or a
+control character, so a password holding one is not there in its raw form.
+Only the raw form and the form after one JSON escaping are cut; text escaped
+twice or encoded in another way (base64, URL encoding) can still hold a
+secret. In this order, a NUL inside a connection string cannot hide it. The
+`document_id` column is not cleaned: retry needs the exact id.
 
-The line printed for a failed pair is redacted the same way. There the letter
-case matters: an error that is not a data error (class 42, such as 42P01 for a
-regclass column) is not recorded as a failed document, it fails the pair and is
-printed. PostgreSQL folds an unquoted name to lower case before quoting it in
-such a message (`relation "postgres://u:secretpw@h/db" does not exist`), and
-cuts the name to 63 bytes: when the cut falls inside a password, the printed
-line keeps the beginning of the password, up to the cut.
+The line printed for a failed pair is redacted the same way, in the raw forms
+only. There the letter case matters: an error that is not a data error (class
+42, such as 42P01 for a regclass column) is not recorded as a failed document,
+it fails the pair and is printed. PostgreSQL folds an unquoted name to lower
+case before quoting it in such a message (`relation "postgres://u:secretpw@h/db"
+does not exist`), and cuts the name to 63 bytes: when the cut falls inside a
+password, the printed line keeps the beginning of the password, up to the cut.
 
 A failure is removed when the same or a newer version of the document later
-succeeds. `run --retry-failed` re-reads recorded documents by `_id`, for use
-after fixing a converter. A run with unresolved failures exits with a non-zero
-code.
+succeeds. A run with unresolved failures exits with a non-zero code.
+
+**`run --retry-failed`**, for use after fixing a converter or a table, reads the
+recorded failures of the configured pairs again by `_id`: no scan, and no
+checkpoint is created or moved. A retried document may be newer than U; a
+checkpoint moved past it would skip documents no scan has read yet, and the
+next scan reads it again anyway. Groups, parallel pairs and connections are as
+in a normal run. The records are read in pages of `batchSize`, ordered by
+`document_id`, each page after the last id of the previous one, so each record
+is tried once per run, also one that fails again. Per page: the records, then a
+`hello` on the primary, then one causal find by `_id` with the scan's read
+options, read to its end, then one transaction with the scan's conversion,
+upsert, savepoint split and failure recording. The `hello` comes after the
+records were read: a record written by another run names a document that
+exists at that T.
+
+| Current document | Result | Record |
+|---|---|---|
+| converts and PostgreSQL accepts the row (also unchanged or older) | retried successfully | removed, also when its cursor is now lower than the recorded one |
+| fails again | still failing | stays; error and cursor replaced as in a normal run |
+| has no single valid cursor date | cannot be copied | stays |
+| does not exist | gone | removed |
+| not found, but the stored id may not be exact | not found | stays |
+
+A found document answers the record whose text equals its own `_id` text. An
+id text is parsed as canonical Extended JSON (a relaxed parse would turn an
+Int64 above 2^53 into another number); a text that cannot be parsed is "not
+found". Finding nothing proves a document gone only if its text is exact: not
+when it holds U+FFFD, or a `$numberLong` that a double may have produced (a
+double 2^60 is stored as `{"$numberLong":"1152921504606847000"}`, another
+number). A removal never deletes a record that another run replaced after the
+retry read it (its `xmin` changed), except under the rule above (a recorded
+version up to the one that succeeded). A pair whose collection does not exist
+removes nothing and fails: every record would look gone.
 
 Documents whose cursor field is missing, not a date, or an array never match
 the scan's filter. A nested cursor path that crosses an array (`meta.updatedAt`
@@ -330,18 +367,40 @@ a document is counted as skipped. Neither kind is copied or recorded;
 
 On SIGTERM or SIGINT: every running pair stops reading and finishes the batch
 being committed; later groups do not start; connections are closed; exit with
-code 0. A second signal, or a hard kill, ends the process
-at once; PostgreSQL rolls back the open transaction.
+code 0. `run --retry-failed` stops the same way, page by page. A second signal, or a hard kill,
+ends the process at once; PostgreSQL rolls back the open transaction.
 
 ## CLI
 
 | Command | Action |
 |---|---|
-| `run` | One cycle. `--full` ignores checkpoints, `--retry-failed` as above |
+| `run --config <path>` | One cycle |
+| `run ... --full` | One cycle that ignores the checkpoints: every pair scans from the beginning, with the same U, causal read and batch transaction. The stored checkpoint never moves back, so an interrupted full run leaves it as it was |
+| `run ... --retry-failed` | Reads the recorded failures again (see "Failed documents") |
+| `run ... --dry-run` | Alone, with `--full` or with `--retry-failed`: reads and converts what the same command would read, writes nothing |
 | `run --watch` | A cycle every `intervalMs` |
-| `run --dry-run` | Reads and converts, writes nothing, prints counts and errors |
-| `validate` | Both validation steps |
+| `validate --config <path> [--offline]` | Both validation steps |
 | `reconcile` | Compares counts per (source, table) |
+
+`--full` and `--retry-failed` exclude each other; `--offline` is only for `validate`. Wrong usage exits with 2.
+
+**Dry run.** Every PostgreSQL connection of a dry run starts with `SET
+default_transaction_read_only = on` (not the client's options: a connection
+string's own `options` replaces them), so PostgreSQL refuses any write: no row,
+failure record, checkpoint, control schema or table. This is a session
+setting, so a dry run needs a direct connection or a pooler in
+session mode; a pooler in transaction mode could hand the setting to another
+client. Missing control tables
+mean no checkpoint and no failures. Each pair prints documents read, converted,
+failed and skipped, then at most 10 failed documents (id and error) and how
+many more there are. Each such line is cleaned like a stored error, then every
+control character (C0, DEL, C1, U+2028, U+2029) becomes a space, then it is
+shortened: in another order a password could be broken apart before it is
+found, or its start left. PostgreSQL is not asked to accept the rows, so its
+rejections are not found. The exit code is 1 when a pair failed or a document
+failed to convert; failures recorded by earlier runs do not count. With
+`--retry-failed` it also reports gone and not found documents, and removes
+nothing.
 
 While MongoDB is being written to, counts cannot match exactly. Reconcile
 therefore checks a range: rows + failures must lie between the number of
